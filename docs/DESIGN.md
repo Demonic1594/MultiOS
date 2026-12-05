@@ -1,0 +1,83 @@
+# MultiOS design (draft 1)
+
+A full guest Android 12 (arm64) that runs inside an ordinary app on an
+**unrooted** phone, like Virtual Master / VMOS, specialized for:
+
+1. Testing apps, including risky ones, isolated from the phone's own data.
+2. Apps that check the device's identity ("HWID"): each VM must look like a
+   different, consistent device.
+3. Many independent VMs, each with its own identity, location and network.
+
+## Feature priorities
+
+| Priority | Features |
+|---|---|
+| P0 (needed to be useful) | Boot guest to home screen; per-VM device identity (model, brand, product, device, manufacturer, serial, Android ID, IMEI/MEID with randomizer, GPU string); multiple VMs; create/rename/reset/reset-as-new-device; Google on/off |
+| P1 | Location (real or fixed lat/long); network view (SSID, BSSID, MAC, IPv4/IPv6, gateway, DNS); SOCKS5 proxy; backup/restore; repair |
+| P2 | Floating window, miniball, boot in background; display (resolution, refresh, cutout, nav bar); shared clipboard/folder/notifications; network ADB |
+| P3 | Camera bridge; SIM/telephony simulation (incoming SMS/calls, signal, network type); fingerprint |
+| Free | Lock screen PIN/pattern/password (stock Android in the guest) |
+
+## Architecture
+
+```
+Host app (Kotlin): VM list, per-VM settings, floating window, miniball
+└─ ":vm" process (foreground service, one per running VM)
+   ├─ renderer: gfxstream host side → SurfaceView
+   ├─ bridges: input, sensors, battery, GPS, audio, clipboard, notifications
+   └─ guest runtime (Rust or C++)
+      └─ guest Android 12 arm64: init, servicemanager, surfaceflinger, zygote, system_server, apps
+```
+
+### Guest runtime decisions
+
+| Problem | Decision | Rationale |
+|---|---|---|
+| Syscall interception | Patched guest bionic (fast path) + seccomp `RET_TRAP` backstop keyed on instruction pointer. No ptrace | Measured ~0.75–1 µs vs ~27 µs per intercepted call for ptrace (x86 test machine); catches raw `svc` calls; `Seccomp: 2` is normal for every Android app; no `TracerPid` |
+| Running guest executables | Userland ELF loader (no `execve`); fallback: ship executables as `lib*.so` in the APK | Android 10+ blocks `execve` from app-writable storage for targetSdk ≥ 29 |
+| Binder | Emulate binder, hwbinder, vndbinder inside the runtime over shared memory | Apps can't run a second service manager on the phone's binder |
+| Graphics | gfxstream (guest encoder in ROM, host decoder in `:vm`) | Independent of the phone's GPU driver version; Google already runs this path on phones (Linux Terminal) |
+| Filesystem | One read-only shared system tree + one data dir per VM, paths redirected; uids/modes kept in a metadata table | No `mount` without root; all files really belong to the host app's uid |
+| Hardware | Thin guest HAL stubs talking to the host over one shared-memory channel | One mechanism for GPS, sensors, battery, audio, RIL, Wi-Fi, camera |
+| Process killer | First-run setup: Android 14+ "Disable child process restrictions"; 12L/13 self-ADB via Wireless debugging; re-checked on every VM boot | A booted guest exceeds the 32 phantom-process limit |
+
+### Identity model (P0)
+
+Each VM has a profile (JSON) generated from a **device template** that is
+consistent with the host's hardware class: if the phone is a Snapdragon, the
+templates are Snapdragon devices, so the kernel, `/proc/cpuinfo` and GPU the
+guest really sees don't contradict the claimed model.
+
+- Build fields → guest `build.prop` generated at boot from the profile.
+- Android ID → guest settings DB (per app signing key, like real Android 8+).
+- IMEI/MEID → guest RIL; randomizer uses real TACs for the template's model and
+  a valid Luhn check digit.
+- GPU string → gfxstream renderer reports the template's GPU name.
+- "Reset as new device" → wipe the VM's data dir + regenerate profile.
+
+### Detection surfaces the runtime must virtualize
+
+`/proc/self/maps`, `/proc/self/exe`, `/proc/self/mountinfo`, `/proc` process
+list (hide host `:vm` process), `/proc/*/attr/current` (SELinux contexts),
+`getuid` (guest uids), network interfaces/netlink, `uname`/cpuinfo (must stay
+consistent with the template).
+
+Known ceiling: Play Integrity's device verdict will fail. Apps that require
+it won't run.
+
+## Milestones (riskiest first)
+
+| # | Goal | Done when |
+|---|---|---|
+| M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
+| M1 | Userland loader | A guest arm64 binary (toybox) runs from the guest tree with redirection: `ls /system` lists guest files ← **now** |
+| M2 | Binder emulation | guest `servicemanager` + two processes exchange a binder call |
+| M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
+| M4 | Boot | `system_server` + launcher: home screen |
+| M5 | P0 features | identity profiles, multiple VMs, reset-as-new-device |
+
+## Open questions
+
+- Guest ROM source: AOSP 12 vs LineageOS 19 (decide at M1; both Apache-licensed bases).
+- Runtime language: Rust (memory safety in the layer apps attack) vs C++ (closer to AOSP code).
+- Distribution outside Google Play is assumed.
