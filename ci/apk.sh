@@ -48,7 +48,8 @@ cp "build/guest-$arch.tar.gz" "$out/assets/guest.tar.gz"
 cp tests/m1.sh "$out/assets/m1.sh"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 
-version_code=$(git rev-list --count HEAD 2>/dev/null || echo 1)
+# CI checkouts are shallow, so prefer the run number there.
+version_code=${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
 version_name=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
 "$BT/aapt2" link -o "$out/unsigned.apk" -I "$JAR" \
   --manifest app/AndroidManifest.xml -A "$out/assets" \
