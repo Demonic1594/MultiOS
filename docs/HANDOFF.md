@@ -37,7 +37,8 @@ Full design: `docs/DESIGN.md`.
   on #1): M1.
 - **CI** (`.github/workflows/ci.yml`, was probe.yml): NDK builds; M0 + M1 on
   x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and the Android 12
-  emulator; artifacts `probe-android-arm64` and `m1-kit-android-arm64`.
+  emulator (from `adb shell` and from the test app); artifacts
+  `probe-android-arm64`, `m1-kit-android-arm64`, `m1-app-android-arm64`.
 
 ## Decisions already made (see DESIGN.md for rationale)
 - Interception: patched guest bionic (fast path) + seccomp RET_TRAP backstop. No
@@ -55,9 +56,11 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. Test APK targeting a current SDK, to run the M1 test in the strict
-   `untrusted_app` domain (mapping app files executable allowed, `execve` of
-   them denied) on the emulator in CI and on the phone.
+1. Phone run of the M1 test app (`m1-app-android-arm64`, README), which
+   runs the test in the strict `untrusted_app` domain: an app targeting SDK
+   37 may map its files executable but not `execve` them. The app is in
+   `app/`, built by `ci/apk.sh` (no Gradle); the CI emulator job runs it
+   too. Notes: `docs/M1.md` "Running inside an app".
 2. M2: guest init + property area (bionic wants root-owned property files ->
    needs the uid view/metadata table) + binder emulation. Guest fork and
    in-process exec already work (runtime/exec.c), which init needs.
@@ -68,6 +71,8 @@ screen; M5 the P0 identity features.
 - NDK r27c: `ANDROID_NDK_HOME=... ci/build.sh`.
 - Guest tree: `ci/guest.sh x86_64 WORKDIR` (downloads ~630 MB, checks SHA-1),
   then `sh tests/m1.sh build/mos-run-host GUEST_DIR`.
+- Test app: `ci/apk.sh x86_64|arm64` after the above (needs a JDK; downloads
+  pinned SDK build-tools and platform 37, ~130 MB, into build/android-sdk).
 - A launcher built against bionic for Linux testing must be PIE or linked
   away from 0x200000 (`-static -Wl,--image-base=0x40000000`); NDK
   `-static-pie` binaries crash on Linux.

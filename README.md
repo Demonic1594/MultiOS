@@ -5,8 +5,9 @@ guest Android 12 with its own per-VM device identity, location and network,
 for testing apps (including risky ones) in isolation.
 
 Design: [docs/DESIGN.md](docs/DESIGN.md). Status: **M0 done** ([phone results](docs/results/M0.md));
-**M1 done in CI** ([notes](docs/M1.md), [results](docs/results/M1.md)): real Android 12 programs run
-from a guest tree through our own loader. Phone run pending (below).
+**M1 done** in CI and on the phone ([notes](docs/M1.md), [results](docs/results/M1.md)): real
+Android 12 programs run from a guest tree through our own loader. Next check: the
+same test from inside an app (below).
 
 ## M1: run real Android 12 programs on your phone (no PC needed)
 
@@ -22,6 +23,21 @@ sh m1/run.sh
 
 Every check should say `PASS`; the output is also saved to `Download/m1-out.txt`.
 Please share it.
+
+### The same test as an app
+
+This runs the test the way MultiOS itself will run, inside an ordinary app
+targeting a current SDK (Termux targets an old one).
+
+1. From the same Artifacts list, download `m1-app-android-arm64` and unzip
+   it (Files app, or `unzip` in Termux) to get `multios-m1-test-arm64.apk`.
+2. Tap the APK to install it, allowing installs from that app if asked.
+   Play Protect may warn about an unknown app ("Install anyway"). Every CI
+   build is signed with a new test key, so uninstall the previous one before
+   installing a newer one.
+3. Open **MultiOS M1 test**. It runs by itself. Every check should say
+   `PASS`, and the SELinux context near the top should be
+   `u:r:untrusted_app:...`. Use **Share**, or send `Download/m1-app-out.txt`.
 
 ## M0: run the probe on your phone (no PC needed)
 
@@ -60,13 +76,14 @@ Every line under "Redirection" should say `PASS`. Please share the full output.
 |---|---|
 | `linux-x86_64` | Builds all targets with the Android NDK; M0 probe and M1 loader test (Android 12 x86_64 guest) on x86_64 Linux |
 | `linux-arm64` | M0 probe and M1 loader test on a real ARM64 CPU, running real arm64 Android 12 binaries (GitHub's arm64 runner, Linux) |
-| `android-emulator` | M0 probe and M1 loader test inside a real Android 12 (API 31, x86_64) emulator |
-| `phone-kit` | Packs `m1-kit-android-arm64`: `mos-run`, an arm64 guest tree and the test |
+| `android-emulator` | M0 probe and M1 loader test inside a real Android 12 (API 31, x86_64) emulator, from `adb shell` and then from inside the M1 test app (SELinux `untrusted_app`) |
+| `phone-kit` | Packs `m1-kit-android-arm64` (`mos-run`, an arm64 guest tree and the test, for Termux) and builds `m1-app-android-arm64` (the test app) |
 
 Guest trees come from Google's Android 12 emulator system images, built by
 [`tools/mkguest.py`](tools/mkguest.py) (`ci/guest.sh`).
 
-Limits: the emulator job runs from `adb shell`, not from inside an app, so it
-does not exercise the seccomp filter and SELinux rules apps run under (the
-phone runs from Termux do; a test APK will). Nothing in CI replaces a real
-phone for GPU, vendor-kernel and performance checks.
+The test app (`app/`) is built by [`ci/apk.sh`](ci/apk.sh) with the SDK's
+aapt2, d8 and apksigner, without Gradle.
+
+Limits: nothing in CI replaces a real phone for GPU, vendor-kernel and
+performance checks.
