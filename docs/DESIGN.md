@@ -69,8 +69,8 @@ it won't run.
 
 | # | Goal | Done when |
 |---|---|---|
-| M0 | Interception works on the target phone | `probe` prints `RESULT: PASS` on the phone ← **now** |
-| M1 | Userland loader | A guest arm64 binary (toybox) runs from the guest tree with redirection: `ls /system` lists guest files |
+| M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
+| M1 | Userland loader | A guest arm64 binary (toybox) runs from the guest tree with redirection: `ls /system` lists guest files ← **now** |
 | M2 | Binder emulation | guest `servicemanager` + two processes exchange a binder call |
 | M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
 | M4 | Boot | `system_server` + launcher: home screen |
