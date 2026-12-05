@@ -82,6 +82,24 @@ same "guest sees no host system properties" "$(guest /system/bin/getprop ro.buil
 check "/proc is the host kernel's, with our filter on top" \
   "$(guest /system/bin/toybox grep '^Seccomp:' /proc/self/status)" -E '^Seccomp:[[:space:]]+2$'
 
+echo "== Guest processes (fork + in-process exec) =="
+same "guest shell runs guest programs: ls /system | grep" \
+  "$(guest /system/bin/sh -c 'ls /system | grep -x build.prop')" "build.prop"
+same "exec replaces the image; /proc/self/exe follows" \
+  "$(guest /system/bin/sh -c 'exec readlink /proc/self/exe')" "/system/bin/toybox"
+same "vfork users work (xargs)" "$(guest /system/bin/sh -c 'seq 1 3 | xargs echo')" "1 2 3"
+same "exit status through exec" "$(guest /system/bin/sh -c '/system/bin/sh -c "exit 7"; echo $?')" "7"
+same "exec errors come back: missing file" \
+  "$(guest /system/bin/sh -c '/system/bin/no_such_program 2>/dev/null; echo $?')" "127"
+same "exec errors come back: not executable" \
+  "$(guest /system/bin/sh -c '/system/build.prop 2>/dev/null; echo $?')" "126"
+mkdir -p "$G/data/local/tmp"
+printf '#!/system/bin/sh\necho "script $0 $*"\n' > "$G/data/local/tmp/m1-script"
+chmod 755 "$G/data/local/tmp/m1-script"
+same "#! scripts run" \
+  "$(guest /system/bin/sh -c '/data/local/tmp/m1-script a b')" "script /data/local/tmp/m1-script a b"
+same "nested shells" "$(guest /system/bin/sh -c 'sh -c "sh -c \"echo deep\""')" "deep"
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "RESULT: PASS - guest programs run from the guest tree"

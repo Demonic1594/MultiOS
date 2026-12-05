@@ -70,7 +70,7 @@ it won't run.
 | # | Goal | Done when |
 |---|---|---|
 | M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
-| M1 | Userland loader | Done in CI (x86_64 + arm64 Linux, Android 12 emulator); phone run pending ([notes](M1.md), [results](results/M1.md)). Next: in-process `execve` |
+| M1 | Userland loader | Done in CI (x86_64 + arm64 Linux, Android 12 emulator), incl. guest fork + in-process `execve`; phone run pending ([notes](M1.md), [results](results/M1.md)) |
 | M2 | Binder emulation (+ init, guest property area) | guest `servicemanager` + two processes exchange a binder call |
 | M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
 | M4 | Boot | `system_server` + launcher: home screen |

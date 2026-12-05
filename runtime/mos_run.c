@@ -202,15 +202,21 @@ int main(int argc, char **argv) {
   snprintf(g.exe_host, sizeof g.exe_host, "%s", real);
   snprintf(g.exe_guest, sizeof g.exe_guest, "%s", real + root_len);
 
+  // Before anything of the guest's is mapped: what the runtime keeps across
+  // guest execs, and the host's auxv the guest's is built from.
+  if (rt_save_auxv() || rt_exec_init()) die("cannot read /proc/self: %s%s", strerror(errno), "");
+
   char err[512];
   struct rt_image image, interp;
-  if (rt_load_elf(g.exe_host, &image, err, sizeof err)) die("%s%s", err, "");
+  long rc = rt_load_elf(g.exe_host, &image, err, sizeof err);
+  if (rc) die("%s (%s)", err, strerror((int)-rc));
   if (verbose) fprintf(stderr, "mos-run: %s at %#lx\n", g.exe_guest, (unsigned long)image.base);
   int dynamic = image.interp[0] != 0;
   if (dynamic) {
     char ip[PATH_MAX];
     host_path(ip, sizeof ip, image.interp);
-    if (rt_load_elf(ip, &interp, err, sizeof err)) die("interpreter %s", err, "");
+    rc = rt_load_elf(ip, &interp, err, sizeof err);
+    if (rc) die("interpreter %s (%s)", err, strerror((int)-rc));
     if (verbose) fprintf(stderr, "mos-run: interpreter %s at %#lx\n", image.interp, (unsigned long)interp.base);
   }
   void *sp = rt_build_stack(&image, dynamic ? &interp : NULL, gargv, env, prog, err, sizeof err);

@@ -15,6 +15,7 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -77,9 +78,10 @@ static const int trapped[] = {
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
   __NR_chmod, __NR_chown, __NR_lchown, __NR_utime, __NR_utimes, __NR_futimesat,
-  __NR_mknod, __NR_uselib,
+  __NR_mknod, __NR_uselib, __NR_vfork,
 #endif
 };
+// Also trapped, by a separate rule: clone() with CLONE_VFORK.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
 // Paths that stay on the host: the kernel's views, which the guest shares...
@@ -180,12 +182,26 @@ const char *rt_map_path(const char *p, char *buf, size_t cap) { return map_path(
 
 // Host path -> guest path, in place, for results the kernel hands back
 // (readlink targets, getcwd). Paths outside the guest root are left as is.
-RT_NOSSP static long unmap_inplace(char *s, long len) {
+RT_NOSSP long rt_unmap_path(char *s, long len) {
   long r = (long)G.root_len;
   if (len < r || !mequal(s, G.root, (size_t)r) || (len > r && s[r] != '/')) return len;
   if (len == r) { s[0] = '/'; return 1; }
   mmove_down(s, s + r, (size_t)(len - r));
   return len - r;
+}
+
+RT_NOSSP void rt_set_exe(const char *guest, const char *host) {
+  size_t g = slen(guest), h = slen(host);
+  if (g >= sizeof G.exe_guest || h >= sizeof G.exe_host) return;
+  mcopy(G.exe_guest, guest, g + 1);
+  mcopy(G.exe_host, host, h + 1);
+}
+
+RT_NOSSP void rt_reset_guest_sigsys(void) {
+  void *h;
+  mcopy(&h, guest_sigsys, sizeof h);
+  for (int i = 0; i < KSA_SIZE; i++) guest_sigsys[i] = 0;
+  if (h == (void *)SIG_IGN) mcopy(guest_sigsys, &h, sizeof h);
 }
 
 // ---- syscall emulation ----------------------------------------------------------
@@ -202,7 +218,7 @@ RT_NOSSP static long do_readlink(long dirfd, const char *path, char *ubuf, long 
     if (path && !m) return -ENAMETOOLONG;
     r = rt_syscall(__NR_readlinkat, dirfd, (long)m, (long)b2, BUFSZ, 0, 0);
     if (r < 0) return r;
-    r = unmap_inplace(b2, r);
+    r = rt_unmap_path(b2, r);
   }
   if (r > usz) r = usz;
   mcopy(ubuf, b2, (size_t)r);
@@ -212,14 +228,14 @@ RT_NOSSP static long do_readlink(long dirfd, const char *path, char *ubuf, long 
 RT_NOSSP static long do_getcwd(char *ubuf, long usz, char *b) {
   long r = rt_syscall(__NR_getcwd, (long)b, BUFSZ, 0, 0, 0, 0);
   if (r < 0) return r;
-  long len = unmap_inplace(b, r - 1);  // r counts the NUL
+  long len = rt_unmap_path(b, r - 1);  // r counts the NUL
   b[len] = 0;
   if (len + 1 > usz) return -ERANGE;
   mcopy(ubuf, b, (size_t)len + 1);
   return len + 1;
 }
 
-RT_NOSSP static long dispatch(long nr, long a[6]) {
+RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   char b1[BUFSZ], b2[BUFSZ];
   const char *m;
 #define MAP(i, buf)                                                     \
@@ -272,11 +288,25 @@ RT_NOSSP static long dispatch(long nr, long a[6]) {
       }
       break;
 
-    case __NR_execve:
+    case __NR_execve:  // never returns on success (exec.c)
+      return rt_exec(AT_FDCWD, (const char *)a[0], (char *const *)a[1], (char *const *)a[2], 0, uc);
     case __NR_execveat:
-      // The kernel would load the program with the host's view of "/" and
-      // drop our SIGSYS handler; in-process exec is the next M1 step.
-      return -ENOSYS;
+      return rt_exec(a[0], (const char *)a[1], (char *const *)a[2], (char *const *)a[3], a[4], uc);
+
+    // vfork: the child shares the parent's memory until it execs, but our
+    // exec replaces the memory image in place, which would destroy the
+    // parent's. Make it a fork (the child gets a copy; the parent just doesn't
+    // wait). Only for clones without a new stack: a child started on a new
+    // stack would resume inside this handler on that stack.
+    case __NR_clone:
+      if (a[1]) return -ENOSYS;
+      a[0] &= ~(long)(CLONE_VM | CLONE_VFORK);
+      break;
+#ifdef __x86_64__
+    case __NR_vfork:
+      nr = __NR_fork;
+      break;
+#endif
 
     case __NR_openat: case __NR_newfstatat: case __NR_faccessat:
     case __NR_mkdirat: case __NR_unlinkat: case __NR_mknodat: case __NR_fchmodat:
@@ -380,14 +410,14 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
   long a[6];
   for (int i = 0; i < 6; i++) a[i] = ARG(uc, i);
   rt_n_trapped++;
-  SET_RET(uc, dispatch(si->si_syscall, a));
+  SET_RET(uc, dispatch(si->si_syscall, a, ucv));
 }
 
 int rt_intercept_install(const struct rt_guest *g) {
   memcpy(&G, g, sizeof G);
 
   uintptr_t s = (uintptr_t)rt_stub_start, e = (uintptr_t)rt_stub_end;
-  struct sock_filter f[16 + NTRAPPED];
+  struct sock_filter f[24 + NTRAPPED];
   int i = 0;
   f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
   f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, RT_AUDIT_ARCH, 1, 0);
@@ -398,6 +428,10 @@ int rt_intercept_install(const struct rt_guest *g) {
   f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1);
   f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 #endif
+  // clone(): trap only with CLONE_VFORK (flags are argument 0 on both arches).
+  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 2);
+  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_VFORK, NTRAPPED + 1, NTRAPPED);
   for (int k = 0; k < NTRAPPED; k++)
     f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped[k], (unsigned char)(NTRAPPED - k), 0);
   f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);

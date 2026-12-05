@@ -22,7 +22,13 @@ __asm__(".text\n"
         " mov x25, xzr\n mov x26, xzr\n mov x27, xzr\n mov x28, xzr\n"
         " mov x29, xzr\n mov x30, xzr\n"
         " br x16\n"
-        ".size rt_enter, .-rt_enter\n");
+        ".size rt_enter, .-rt_enter\n"
+
+        // rt_call_on_stack(fn, arg, stack_top)
+        ".globl rt_call_on_stack\n.type rt_call_on_stack,%function\nrt_call_on_stack:\n"
+        " mov sp, x2\n mov x16, x0\n mov x0, x1\n mov x29, xzr\n mov x30, xzr\n"
+        " blr x16\n brk #0\n"
+        ".size rt_call_on_stack, .-rt_call_on_stack\n");
 #elif defined(__x86_64__)
 __asm__(".text\n"
         ".globl rt_syscall\n.type rt_syscall,@function\nrt_syscall:\n"
@@ -40,7 +46,13 @@ __asm__(".text\n"
         " xor %r8d,%r8d\n xor %r9d,%r9d\n xor %r10d,%r10d\n"
         " xor %r12d,%r12d\n xor %r13d,%r13d\n xor %r14d,%r14d\n xor %r15d,%r15d\n"
         " jmp *%r11\n"
-        ".size rt_enter, .-rt_enter\n");
+        ".size rt_enter, .-rt_enter\n"
+
+        // rt_call_on_stack(fn, arg, stack_top)
+        ".globl rt_call_on_stack\n.type rt_call_on_stack,@function\nrt_call_on_stack:\n"
+        " mov %rdx,%rsp\n mov %rdi,%rax\n mov %rsi,%rdi\n xor %ebp,%ebp\n"
+        " call *%rax\n ud2\n"
+        ".size rt_call_on_stack, .-rt_call_on_stack\n");
 #else
 #error "MultiOS runtime supports arm64 and x86_64 only"
 #endif

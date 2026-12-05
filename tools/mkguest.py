@@ -380,6 +380,32 @@ def closure(root, programs):
     return files, links
 
 
+def program_links(root, files):
+    """Symlinks in the bin directories that lead to an included program
+    (toybox's ls, cat, ...), so shells in a minimal tree find them by name."""
+    links = set()
+    dirs = ["/system/bin", "/system/xbin", "/vendor/bin", "/product/bin", "/system_ext/bin"]
+    apex = os.path.join(root, "apex")
+    if os.path.isdir(apex):
+        dirs += [f"/apex/{a}/bin" for a in sorted(os.listdir(apex))]
+    for d in dirs:
+        hd = os.path.join(root, d.lstrip("/"))
+        if not os.path.isdir(hd) or os.path.islink(hd):
+            continue
+        for name in sorted(os.listdir(hd)):
+            g = f"{d}/{name}"
+            if not os.path.islink(os.path.join(hd, name)):
+                continue
+            chain = set()
+            try:
+                real = guest_resolve(root, g, chain)
+            except SystemExit:
+                continue
+            if real in files:
+                links |= chain
+    return links
+
+
 def copy_subset(root, out, files, links):
     for g in sorted(files | links):
         src = os.path.join(root, g.lstrip("/"))
@@ -429,6 +455,7 @@ def main():
             raise SystemExit("--only needs --out")
         out = os.path.abspath(a.out)
         files, links = closure(root, a.only)
+        links |= program_links(root, files)
         for pat in MINIMAL_EXTRAS:
             for hp in glob.glob(os.path.join(root, pat.lstrip("/"))):
                 if os.path.isfile(hp):

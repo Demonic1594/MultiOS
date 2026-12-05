@@ -23,6 +23,9 @@ extern char rt_stub_start[], rt_stub_end[];
 // other register zeroed, the way the kernel starts a fresh program.
 __attribute__((noreturn)) void rt_enter(void *sp, uintptr_t entry);
 
+// Call fn(arg) on another stack; fn must not return.
+__attribute__((noreturn)) void rt_call_on_stack(void (*fn)(void *), void *arg, void *stack_top);
+
 // ---- interceptor (intercept.c) ----------------------------------------------
 struct rt_guest {
   char root[RT_ROOT_MAX];        // host path of the guest's "/", no trailing slash
@@ -43,6 +46,13 @@ const char *rt_map_path(const char *p, char *buf, size_t cap);
 // Counters, for tests and diagnostics.
 extern volatile long rt_n_trapped, rt_n_foreign;
 
+// The guest program /proc/self/exe stands for (changes on exec).
+void rt_set_exe(const char *guest, const char *host);
+// Host path -> guest path, in place; returns the new length.
+long rt_unmap_path(char *s, long len);
+// Forget the guest's SIGSYS handler (exec resets handlers), keeping SIG_IGN.
+void rt_reset_guest_sigsys(void);
+
 // ---- loader (loader.c) --------------------------------------------------------
 struct rt_image {
   uintptr_t base;      // load bias (0 for ET_EXEC)
@@ -52,11 +62,26 @@ struct rt_image {
   char interp[RT_PATH_MAX];  // PT_INTERP, empty if static
 };
 
-// Map an ELF file (host path) into memory. Returns 0, or -1 with err filled.
-int rt_load_elf(const char *host_path, struct rt_image *out, char *err, size_t errcap);
+// Save the host's auxv (read once, before the guest starts) and look in it.
+int rt_save_auxv(void);
+unsigned long rt_getauxval(unsigned long type);
+
+// Map an ELF file (host path) into memory. Returns 0, or -errno with err set
+// to "path: what went wrong".
+long rt_load_elf(const char *host_path, struct rt_image *out, char *err, size_t errcap);
 
 // Build a fresh initial stack (argc, argv, envp, auxv) as the kernel would for
 // exe (+ interp when it is dynamic). Returns the initial stack pointer.
 void *rt_build_stack(const struct rt_image *exe, const struct rt_image *interp,
                      char *const argv[], char *const envp[], const char *execfn,
                      char *err, size_t errcap);
+
+// ---- in-process exec (exec.c) -------------------------------------------------
+// Record the host's mappings (kept across guest execs) and set up the stack
+// exec runs on. Call once, before loading the guest.
+int rt_exec_init(void);
+
+// Emulate execve/execveat for the guest, from the SIGSYS handler. Returns
+// -errno if the exec fails early (as execve would); does not return on
+// success. uc is the handler's ucontext (for the signal mask to keep).
+long rt_exec(long dirfd, const char *path, char *const argv[], char *const envp[], long flags, void *uc);

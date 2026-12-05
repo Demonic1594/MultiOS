@@ -25,7 +25,9 @@ Full design: `docs/DESIGN.md`.
   tree: our ELF loader maps the program + the guest's own linker64 (no execve),
   the guest linker loads guest libs through the interceptor. Chroot-like path
   view; /proc/self/exe, readlink, getcwd translated; guest can't touch SIGSYS;
-  guest never sees host system properties. Notes + gaps: `docs/M1.md`.
+  guest never sees host system properties. Guest fork + in-process exec
+  (handler unmaps the old image, loads the new one; vfork -> fork), so guest
+  shells, pipelines, xargs, #! scripts work. Notes + gaps: `docs/M1.md`.
   - Code: `runtime/` (C; post-jump parts freestanding), `tools/mkguest.py`
     (guest tree from Google's Android 12 emulator images), `tests/m1.sh`.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
@@ -53,11 +55,9 @@ Full design: `docs/DESIGN.md`.
 
 ## Next
 1. Phone run of the M1 kit (README "M1" section) -> `docs/results/M1.md`.
-2. In-process `execve` (guest exec currently returns ENOSYS): tear down the
-   guest image, load the new one from the SIGSYS handler on a runtime stack,
-   close O_CLOEXEC fds, reset handlers, vfork -> fork. Needed by M2.
-3. M2: guest init + property area (bionic wants root-owned property files ->
-   needs the uid view/metadata table) + binder emulation.
+2. M2: guest init + property area (bionic wants root-owned property files ->
+   needs the uid view/metadata table) + binder emulation. Guest fork and
+   in-process exec already work (runtime/exec.c), which init needs.
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home
 screen; M5 the P0 identity features.
 
