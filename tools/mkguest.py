@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Build a MultiOS guest root from an Android system image.
+
+Reads an emulator or GSI image (GPT disk with a `super` partition, a raw
+`super` image, or a raw ext4 partition), extracts the system, system_ext,
+product and vendor partitions with debugfs (e2fsprogs; no root, no mount),
+flattens the APEXes into /apex/<name>/ the way apexd would mount them, and
+rewrites absolute symlinks as relative ones so they resolve inside the guest
+root instead of on the host.
+
+  mkguest.py IMAGE STAGING                       # full tree
+  mkguest.py IMAGE STAGING --only /system/bin/toybox --out MINI
+      # MINI = just those programs, their interpreter and every library they
+      # need (DT_NEEDED closure), plus the files in MINIMAL_EXTRAS
+
+Stdlib only. Needs `debugfs` on PATH.
+"""
+import argparse
+import glob
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+SECTOR = 512
+LP_GEOMETRY_MAGIC = 0x616C4467
+LP_HEADER_MAGIC = 0x414C5030
+EXT4_MAGIC = b"\x53\xef"
+PARTITIONS = ("system", "system_ext", "product", "vendor")
+HOST_ONLY = ("/proc", "/sys", "/dev")  # symlinks into these keep pointing at the host
+
+# Always copied into a minimal tree (globs, guest paths): what init and the
+# dynamic linker read besides the programs' own libraries.
+MINIMAL_EXTRAS = (
+    "/init.environ.rc", "/system/build.prop", "/system/etc/linker.config.pb",
+    "/system/etc/public.libraries.txt", "/apex/apex-info-list.xml",
+    "/apex/*/apex_manifest.pb", "/apex/*/etc/linker.config.pb",
+)
+# Empty directories a minimal tree still needs.
+MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev")
+
+
+# ---- image layout -----------------------------------------------------------
+def gpt_partitions(f):
+    f.seek(512)
+    hdr = f.read(92)
+    if hdr[:8] != b"EFI PART":
+        return None
+    lba, count, size = struct.unpack_from("<QII", hdr, 72)
+    f.seek(lba * SECTOR)
+    out = {}
+    for _ in range(count):
+        e = f.read(size)
+        first, last = struct.unpack_from("<QQ", e, 32)
+        if first:
+            name = e[56:128].decode("utf-16le").rstrip("\0")
+            out[name] = (first * SECTOR, (last - first + 1) * SECTOR)
+    return out
+
+
+def is_ext4(f, off):
+    f.seek(off + 1080)
+    return f.read(2) == EXT4_MAGIC
+
+
+def lp_partitions(f, base):
+    """Logical partitions of a dynamic-partitions `super` at byte offset base."""
+    f.seek(base + 4096)
+    if struct.unpack("<I", f.read(4))[0] != LP_GEOMETRY_MAGIC:
+        return None
+    f.seek(base + 3 * 4096)  # reserved 4 KiB + two geometry copies
+    h = f.read(256)
+    magic, _major, _minor, header_size = struct.unpack_from("<IHHI", h, 0)
+    if magic != LP_HEADER_MAGIC:
+        raise SystemExit("super: bad metadata header")
+    o = 4 + 2 + 2 + 4 + 32 + 4 + 32
+    (p_off, p_n, p_sz), (e_off, e_n, e_sz) = [struct.unpack_from("<III", h, o + 12 * i) for i in range(2)]
+    f.seek(base + 3 * 4096 + header_size)
+    tables = f.read(max(p_off + p_n * p_sz, e_off + e_n * e_sz))
+    extents = [struct.unpack_from("<QIQI", tables, e_off + i * e_sz) for i in range(e_n)]
+    out = {}
+    for i in range(p_n):
+        p = tables[p_off + i * p_sz:][:p_sz]
+        name = p[:36].rstrip(b"\0").decode()
+        _attr, first, n, _group = struct.unpack_from("<IIII", p, 36)
+        # (num_sectors, target_type 0=linear 1=zero, target_data, source)
+        out[name] = [(ns * SECTOR, tt, td * SECTOR + base) for ns, tt, td, _src in extents[first:first + n]]
+    return out
+
+
+def extract_partitions(image, tmp):
+    """Write each wanted partition of `image` as a standalone ext4 file in tmp."""
+    out = {}
+    with open(image, "rb") as f:
+        gpt = gpt_partitions(f)
+        regions = {}
+        if gpt:
+            for name, (off, size) in gpt.items():
+                regions[name] = [(size, 0, off)]
+            if "super" in gpt:
+                regions.update(lp_partitions(f, gpt["super"][0]) or {})
+        else:
+            lp = lp_partitions(f, 0)
+            if lp:
+                regions = lp
+            elif is_ext4(f, 0):
+                regions = {"system": [(os.path.getsize(image), 0, 0)]}
+        for name in PARTITIONS:
+            # A/B images name them system_a etc.
+            ext = regions.get(name) or regions.get(name + "_a")
+            if not ext or not any(n for n, _, _ in ext):
+                continue
+            dst = os.path.join(tmp, name + ".img")
+            with open(dst, "wb") as w:
+                for nbytes, kind, src in ext:
+                    if kind == 1:
+                        w.seek(nbytes, 1)
+                        continue
+                    f.seek(src)
+                    left = nbytes
+                    while left:
+                        chunk = f.read(min(left, 1 << 22))
+                        if not chunk:
+                            raise SystemExit(f"{name}: image truncated")
+                        w.write(chunk)
+                        left -= len(chunk)
+                w.truncate()
+            with open(dst, "rb") as chk:
+                if not is_ext4(chk, 0):
+                    print(f"  skipping {name}: not ext4 (erofs is not supported yet)", file=sys.stderr)
+                    continue
+            out[name] = dst
+    if "system" not in out:
+        raise SystemExit("no ext4 system partition found in " + image)
+    return out
+
+
+def rdump_root(img, dest):
+    """Dump the filesystem's root directory contents into dest."""
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(dest) or ".")
+    try:
+        r = subprocess.run(["debugfs", "-R", f"rdump / {tmp}", img], capture_output=True, text=True)
+        if r.returncode:
+            raise SystemExit(f"debugfs failed on {img}: {r.stderr}")
+        os.makedirs(dest, exist_ok=True)
+        for name in os.listdir(tmp):
+            if name == "lost+found":
+                continue
+            src = os.path.join(tmp, name)
+            dst = os.path.join(dest, name)
+            if os.path.lexists(dst) and os.path.isdir(dst) and not os.path.islink(dst) and not os.listdir(dst):
+                os.rmdir(dst)
+            if os.path.lexists(dst):
+                continue
+            os.rename(src, dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---- APEX flattening --------------------------------------------------------
+def apex_manifest(pb):
+    """(name, version) from apex_manifest.pb: fields 1 (string) and 2 (int64)."""
+    def varint(i):
+        v = shift = 0
+        while True:
+            b = pb[i]; i += 1
+            v |= (b & 0x7F) << shift; shift += 7
+            if not b & 0x80:
+                return v, i
+    i, name, version = 0, None, 0
+    while i < len(pb):
+        key, i = varint(i)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            val, i = varint(i)
+            if field == 2:
+                version = val
+        elif wire == 2:
+            ln, i = varint(i)
+            if field == 1:
+                name = pb[i:i + ln].decode()
+            i += ln
+        elif wire == 5:
+            i += 4
+        elif wire == 1:
+            i += 8
+        else:
+            raise ValueError("unexpected wire type in apex_manifest.pb")
+    if not name:
+        raise ValueError("apex_manifest.pb has no name")
+    return name, version
+
+
+def flatten_apexes(root, tmp):
+    apex_dir = os.path.join(root, "system", "apex")
+    if not os.path.isdir(apex_dir):
+        return []
+    names, infos = [], []
+    for fn in sorted(os.listdir(apex_dir)):
+        path = os.path.join(apex_dir, fn)
+        if not fn.endswith((".apex", ".capex")) or not os.path.isfile(path):
+            continue
+        z = zipfile.ZipFile(path)
+        if fn.endswith(".capex"):
+            z = zipfile.ZipFile(z.open("original_apex"))
+        name, version = apex_manifest(z.read("apex_manifest.pb"))
+        payload = os.path.join(tmp, name + ".img")
+        with z.open("apex_payload.img") as src, open(payload, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 22)
+        with open(payload, "rb") as chk:
+            if not is_ext4(chk, 0):
+                print(f"  skipping apex {name}: payload is not ext4", file=sys.stderr)
+                os.unlink(payload)
+                continue
+        dest = os.path.join(root, "apex", name)
+        shutil.rmtree(dest, ignore_errors=True)
+        rdump_root(payload, dest)
+        os.unlink(payload)
+        names.append(name)
+        infos.append((name, "/system/apex/" + fn, version))
+    # What apexd writes at boot; linkerconfig and others read it.
+    with open(os.path.join(root, "apex", "apex-info-list.xml"), "w") as x:
+        x.write('<?xml version="1.0" encoding="utf-8"?>\n<apex-info-list>\n')
+        for name, path, version in infos:
+            x.write(f'    <apex-info moduleName="{name}" modulePath="{path}" '
+                    f'preinstalledModulePath="{path}" versionCode="{version}" versionName="" '
+                    f'isFactory="true" isActive="true" lastUpdateMillis="0" '
+                    f'provideSharedApexLibs="false" />\n')
+        x.write("</apex-info-list>\n")
+    return names
+
+
+# ---- symlinks ---------------------------------------------------------------
+def relativize_symlinks(root):
+    n = 0
+    for d, dirs, files in os.walk(root):
+        for name in dirs + files:
+            p = os.path.join(d, name)
+            if not os.path.islink(p):
+                continue
+            t = os.readlink(p)
+            if not t.startswith("/") or any(t == h or t.startswith(h + "/") for h in HOST_ONLY):
+                continue
+            guest_dir = "/" + os.path.relpath(d, root) if d != root else "/"
+            rel = os.path.relpath(os.path.normpath(t), guest_dir.replace("/.", "/"))
+            os.unlink(p)
+            os.symlink(rel, p)
+            n += 1
+    return n
+
+
+# ---- minimal closure --------------------------------------------------------
+def guest_resolve(root, gpath, chain):
+    """Resolve gpath inside root, following symlinks; record every hop in chain."""
+    parts = [p for p in gpath.split("/") if p]
+    cur = []
+    hops = 0
+    while parts:
+        part = parts.pop(0)
+        if part == ".":
+            continue
+        if part == "..":
+            if cur:
+                cur.pop()
+            continue
+        cur.append(part)
+        host = os.path.join(root, *cur)
+        if os.path.islink(host):
+            hops += 1
+            if hops > 40:
+                raise SystemExit("symlink loop at /" + "/".join(cur))
+            chain.add("/" + "/".join(cur))
+            t = os.readlink(host)
+            cur.pop()
+            if t.startswith("/"):
+                cur = []
+            parts = [p for p in t.split("/") if p] + parts
+    return "/" + "/".join(cur)
+
+
+def elf_deps(path):
+    """(interp, [needed]) of an ELF file, or None if it isn't one."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF":
+        return None
+    is64 = data[4] == 2
+    if is64:
+        phoff, = struct.unpack_from("<Q", data, 32); phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    else:
+        phoff, = struct.unpack_from("<I", data, 28); phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    loads, interp, dyn = [], None, None
+    for i in range(phnum):
+        o = phoff + i * phentsize
+        if is64:
+            ptype, _fl, off, vaddr, _pa, filesz = struct.unpack_from("<IIQQQQ", data, o)
+        else:
+            ptype, off, vaddr, _pa, filesz = struct.unpack_from("<IIIII", data, o)
+        if ptype == 1:
+            loads.append((vaddr, off, filesz))
+        elif ptype == 3:
+            interp = data[off:off + filesz].rstrip(b"\0").decode()
+        elif ptype == 2:
+            dyn = (off, filesz)
+    needed, strtab = [], None
+    if dyn:
+        fmt, size = ("<qQ", 16) if is64 else ("<iI", 8)
+        entries = [struct.unpack_from(fmt, data, dyn[0] + i * size) for i in range(dyn[1] // size)]
+        for tag, val in entries:
+            if tag == 5:  # DT_STRTAB (vaddr)
+                for va, off, fs in loads:
+                    if va <= val < va + fs:
+                        strtab = off + (val - va)
+        for tag, val in entries:
+            if tag == 1 and strtab is not None:
+                end = data.index(b"\0", strtab + val)
+                needed.append(data[strtab + val:end].decode())
+    return interp, needed
+
+
+def lib_dirs(root, lib):
+    dirs = [f"/system/{lib}", f"/apex/com.android.runtime/{lib}/bionic", f"/apex/com.android.runtime/{lib}"]
+    apex = os.path.join(root, "apex")
+    if os.path.isdir(apex):
+        dirs += [f"/apex/{a}/{lib}" for a in sorted(os.listdir(apex))]
+    dirs += [f"/system_ext/{lib}", f"/product/{lib}", f"/vendor/{lib}"]
+    return dirs
+
+
+def closure(root, programs):
+    files, links = set(), set()
+    todo = list(programs)
+    while todo:
+        g = todo.pop()
+        real = guest_resolve(root, g, links)
+        if real in files:
+            continue
+        host = os.path.join(root, real.lstrip("/"))
+        if not os.path.isfile(host):
+            raise SystemExit(f"missing in guest tree: {g}")
+        files.add(real)
+        deps = elf_deps(host)
+        if not deps:
+            continue
+        interp, needed = deps
+        lib = "lib64" if open(host, "rb").read(5)[4] == 2 else "lib"
+        if interp:
+            todo.append(interp)
+        for n in needed:
+            for d in lib_dirs(root, lib):
+                cand = f"{d}/{n}"
+                if os.path.lexists(os.path.join(root, cand.lstrip("/"))):
+                    todo.append(cand)
+                    break
+            else:
+                raise SystemExit(f"{g}: needed library {n} not found in guest tree")
+    return files, links
+
+
+def copy_subset(root, out, files, links):
+    for g in sorted(files | links):
+        src = os.path.join(root, g.lstrip("/"))
+        dst = os.path.join(out, g.lstrip("/"))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            continue
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+        else:
+            shutil.copy2(src, dst)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("image")
+    ap.add_argument("staging", help="full guest root (reused if it already holds a system/ dir)")
+    ap.add_argument("--only", nargs="*", default=[], help="guest programs for a minimal tree")
+    ap.add_argument("--out", help="where to write the minimal tree (with --only)")
+    a = ap.parse_args()
+
+    root = os.path.abspath(a.staging)
+    if not os.path.isdir(os.path.join(root, "system", "bin")):
+        os.makedirs(root, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(root)) as tmp:
+            parts = extract_partitions(a.image, tmp)
+            print("partitions:", ", ".join(sorted(parts)))
+            rdump_root(parts.pop("system"), root)
+            if not os.path.isdir(os.path.join(root, "system", "bin")):
+                # Not system-as-root: the partition is /system itself.
+                inner = os.path.join(root, "system")
+                tmpd = root + ".sys"
+                os.rename(root, tmpd)
+                os.makedirs(root)
+                os.rename(tmpd, inner)
+            for name, img in parts.items():
+                dest = os.path.join(root, name)
+                if os.path.islink(dest):
+                    os.unlink(dest)
+                rdump_root(img, dest)
+                os.unlink(img)
+            print("apexes:", ", ".join(flatten_apexes(root, tmp)))
+        print("relative symlinks:", relativize_symlinks(root))
+
+    if a.only:
+        if not a.out:
+            raise SystemExit("--only needs --out")
+        out = os.path.abspath(a.out)
+        files, links = closure(root, a.only)
+        for pat in MINIMAL_EXTRAS:
+            for hp in glob.glob(os.path.join(root, pat.lstrip("/"))):
+                if os.path.isfile(hp):
+                    files.add("/" + os.path.relpath(hp, root))
+        copy_subset(root, out, files, links)
+        for d in MINIMAL_DIRS:
+            os.makedirs(os.path.join(out, d.lstrip("/")), exist_ok=True)
+        print(f"minimal tree: {len(files)} files, {len(links)} symlinks -> {out}")
+
+
+if __name__ == "__main__":
+    main()

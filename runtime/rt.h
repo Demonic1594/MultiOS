@@ -1,0 +1,62 @@
+// MultiOS guest runtime: shared declarations.
+//
+// The runtime has two halves:
+//  - loader.c / mos_run.c run in the host world, before the guest starts, and
+//    may use the host libc freely.
+//  - intercept.c keeps running after control passes to the guest. By then the
+//    guest's own libc owns the thread pointer (TPIDR_EL0 / FS), so that code
+//    must not touch TLS: no errno, no stdio, no stack protector. It calls the
+//    kernel only through rt_syscall(), whose single syscall instruction is the
+//    one place our seccomp filter lets through untrapped.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#define RT_PATH_MAX 4096
+#define RT_ROOT_MAX 1024
+
+// Issue a syscall from the trusted stub (never trapped by our filter).
+long rt_syscall(long nr, long a, long b, long c, long d, long e, long f);
+extern char rt_stub_start[], rt_stub_end[];
+
+// Switch to the new stack and jump to the guest's entry point, with every
+// other register zeroed, the way the kernel starts a fresh program.
+__attribute__((noreturn)) void rt_enter(void *sp, uintptr_t entry);
+
+// ---- interceptor (intercept.c) ----------------------------------------------
+struct rt_guest {
+  char root[RT_ROOT_MAX];        // host path of the guest's "/", no trailing slash
+  size_t root_len;
+  char exe_guest[RT_PATH_MAX];   // what /proc/self/exe reads as inside the guest
+  char exe_host[RT_PATH_MAX];    // the host file behind it (for stat/open)
+};
+
+// Install the SIGSYS handler and the seccomp filter. Afterwards every
+// path-taking syscall, from any code in the process, sees the guest's view.
+int rt_intercept_install(const struct rt_guest *g);
+
+// Translate a guest path to the host path the kernel should see. Returns p
+// itself if it needs no change, buf if it was rewritten, or NULL if the result
+// would not fit.
+const char *rt_map_path(const char *p, char *buf, size_t cap);
+
+// Counters, for tests and diagnostics.
+extern volatile long rt_n_trapped, rt_n_foreign;
+
+// ---- loader (loader.c) --------------------------------------------------------
+struct rt_image {
+  uintptr_t base;      // load bias (0 for ET_EXEC)
+  uintptr_t entry;     // absolute entry point
+  uintptr_t phdr;      // absolute address of the program headers
+  size_t phnum, phent;
+  char interp[RT_PATH_MAX];  // PT_INTERP, empty if static
+};
+
+// Map an ELF file (host path) into memory. Returns 0, or -1 with err filled.
+int rt_load_elf(const char *host_path, struct rt_image *out, char *err, size_t errcap);
+
+// Build a fresh initial stack (argc, argv, envp, auxv) as the kernel would for
+// exe (+ interp when it is dynamic). Returns the initial stack pointer.
+void *rt_build_stack(const struct rt_image *exe, const struct rt_image *interp,
+                     char *const argv[], char *const envp[], const char *execfn,
+                     char *err, size_t errcap);
