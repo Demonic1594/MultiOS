@@ -27,6 +27,12 @@ jobs:
         run: |
           mkdir -p build/guest && tar -xzf build/guest-x86_64.tar.gz -C build/guest
           sh tests/m1.sh build/mos-run-host build/guest
+      - uses: actions/cache@v4
+        with:
+          path: build/android-sdk
+          key: android-sdk-${{ hashFiles('ci/apk.sh') }}
+      - name: Build the M1 test app (x86_64, for the emulator)
+        run: ci/apk.sh x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: probe-android-arm64
@@ -38,6 +44,7 @@ jobs:
             build/probe-android-x86_64
             build/mos-run-android-x86_64
             build/guest-x86_64.tar.gz
+            build/multios-m1-test-x86_64.apk
       - uses: actions/upload-artifact@v4
         with:
           name: mos-run-android-arm64
@@ -69,7 +76,8 @@ jobs:
           name: guest-arm64
           path: build/guest-arm64.tar.gz
 
-  # Everything needed to run the M1 test on a phone from Termux, in one zip.
+  # For the phone: the Termux kit (mos-run, guest tree, test in one zip) and
+  # the M1 test app (the same test from inside an ordinary app).
   phone-kit:
     needs: [linux-x86_64, linux-arm64]
     runs-on: ubuntu-24.04
@@ -78,19 +86,31 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: mos-run-android-arm64
-          path: kit-out
+          path: build
       - uses: actions/download-artifact@v4
         with:
           name: guest-arm64
-          path: kit-out
-      - run: |
-          mv kit-out/mos-run-android-arm64 kit-out/mos-run
-          cp kit/run.sh tests/m1.sh kit-out/
+          path: build
+      - name: Pack the Termux kit
+        run: |
+          mkdir kit-out
+          cp build/mos-run-android-arm64 kit-out/mos-run
+          cp build/guest-arm64.tar.gz kit/run.sh tests/m1.sh kit-out/
           ls -la kit-out
+      - uses: actions/cache@v4
+        with:
+          path: build/android-sdk
+          key: android-sdk-${{ hashFiles('ci/apk.sh') }}
+      - name: Build the M1 test app (arm64)
+        run: ci/apk.sh arm64
       - uses: actions/upload-artifact@v4
         with:
           name: m1-kit-android-arm64
           path: kit-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m1-app-android-arm64
+          path: build/multios-m1-test-arm64.apk
 
   android-emulator:
     needs: linux-x86_64
@@ -107,7 +127,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: M0 probe + M1 loader test on Android 12 emulator
+      - name: M0 probe + M1 loader test on Android 12 emulator (adb shell, then the test app)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 31
