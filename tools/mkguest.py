@@ -139,6 +139,24 @@ def extract_partitions(image, tmp):
     return out
 
 
+def make_owner_writable(top):
+    """Give the owner rw (and x on directories) on everything under top.
+
+    The image's modes (e.g. 0555 directories) would stop a non-root user from
+    moving and pruning the tree. The guest's real modes and owners are the
+    runtime's business (metadata table), not the host file system's.
+    """
+    for d, dirs, files in os.walk(top):
+        for name in dirs + files:
+            p = os.path.join(d, name)
+            if os.path.islink(p):
+                continue
+            mode = stat.S_IMODE(os.lstat(p).st_mode)
+            want = mode | (0o700 if name in dirs else 0o600)
+            if want != mode:
+                os.chmod(p, want)
+
+
 def rdump_root(img, dest):
     """Dump the filesystem's root directory contents into dest."""
     tmp = tempfile.mkdtemp(dir=os.path.dirname(dest) or ".")
@@ -146,6 +164,7 @@ def rdump_root(img, dest):
         r = subprocess.run(["debugfs", "-R", f"rdump / {tmp}", img], capture_output=True, text=True)
         if r.returncode:
             raise SystemExit(f"debugfs failed on {img}: {r.stderr}")
+        make_owner_writable(tmp)
         os.makedirs(dest, exist_ok=True)
         for name in os.listdir(tmp):
             if name == "lost+found":
