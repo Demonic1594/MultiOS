@@ -1,0 +1,66 @@
+name: probe
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (Android NDK + host)
+        run: ci/build.sh
+      - name: Run probe on x86_64 Linux
+        run: cd build && ./probe-host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-android-arm64
+          path: build/probe-android-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-android-x86_64
+          path: build/probe-android-x86_64
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run probe on ARM64 Linux
+        run: |
+          mkdir -p build
+          cc -O2 -Wall -Wextra -Werror -o build/probe-arm64 probe/probe.c
+          cd build && ./probe-arm64
+
+  android-emulator:
+    needs: linux-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: probe-android-x86_64
+          path: build
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run probe on Android 12 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          arch: x86_64
+          target: default
+          script: ci/run-on-emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-output
+          path: build/emulator-output.txt
+          if-no-files-found: ignore
