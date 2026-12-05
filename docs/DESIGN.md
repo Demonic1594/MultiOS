@@ -70,14 +70,14 @@ it won't run.
 | # | Goal | Done when |
 |---|---|---|
 | M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
-| M1 | Userland loader | A guest arm64 binary (toybox) runs from the guest tree with redirection: `ls /system` lists guest files ← **now** |
-| M2 | Binder emulation | guest `servicemanager` + two processes exchange a binder call |
+| M1 | Userland loader | Done in CI (x86_64 + arm64 Linux, Android 12 emulator); phone run pending ([notes](M1.md), [results](results/M1.md)). Next: in-process `execve` |
+| M2 | Binder emulation (+ init, guest property area) | guest `servicemanager` + two processes exchange a binder call |
 | M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
 | M4 | Boot | `system_server` + launcher: home screen |
 | M5 | P0 features | identity profiles, multiple VMs, reset-as-new-device |
 
 ## Open questions
 
-- Guest ROM source: AOSP 12 vs LineageOS 19 (decide at M1; both Apache-licensed bases).
-- Runtime language: Rust (memory safety in the layer apps attack) vs C++ (closer to AOSP code).
+- Guest ROM source: AOSP 12 vs LineageOS 19 (both Apache-licensed bases). Tests use Google's AOSP Android 12 emulator images (arm64 + x86_64) for now.
+- Runtime language: Rust (memory safety in the layer apps attack) vs C++ (closer to AOSP code). Settled for the core: the SIGSYS handler and loader stay freestanding C (they run with the guest's libc owning the thread pointer); the open question is only the layers above (binder, bridges).
 - Distribution outside Google Play is assumed.

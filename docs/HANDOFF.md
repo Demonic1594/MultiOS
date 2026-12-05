@@ -20,11 +20,21 @@ Full design: `docs/DESIGN.md`.
     `untrusted_app_27` (a real app context). All redirection checks PASS,
     including raw syscalls that bypass libc. Our filter stacked on Android's app
     filter (Seccomp_filters 1 -> 2). Cost: +931 ns per intercepted call.
+- **M1 (userland loader): DONE in CI, phone run pending.** `mos-run -r ROOT
+  /system/bin/toybox ls /system` runs the real Android 12 toybox from a guest
+  tree: our ELF loader maps the program + the guest's own linker64 (no execve),
+  the guest linker loads guest libs through the interceptor. Chroot-like path
+  view; /proc/self/exe, readlink, getcwd translated; guest can't touch SIGSYS;
+  guest never sees host system properties. Notes + gaps: `docs/M1.md`.
+  - Code: `runtime/` (C; post-jump parts freestanding), `tools/mkguest.py`
+    (guest tree from Google's Android 12 emulator images), `tests/m1.sh`.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
-  results. All checks green, mergeable=clean. Not merged (left to the owner).
-- **CI** (`.github/workflows/probe.yml`): builds Android arm64/x86_64 with the
-  NDK; runs the probe on x86_64 Linux, ARM64 Linux, and an Android 12 (API 31)
-  emulator. Uploads `probe-android-arm64` as an artifact. All passing.
+  results. Not merged (left to the owner).
+- **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
+  on #1): M1.
+- **CI** (`.github/workflows/ci.yml`, was probe.yml): NDK builds; M0 + M1 on
+  x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and the Android 12
+  emulator; artifacts `probe-android-arm64` and `m1-kit-android-arm64`.
 
 ## Decisions already made (see DESIGN.md for rationale)
 - Interception: patched guest bionic (fast path) + seccomp RET_TRAP backstop. No
@@ -41,12 +51,23 @@ Full design: `docs/DESIGN.md`.
   host's hardware class (don't claim a model that contradicts the real CPU/GPU).
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
-## Next: M1 — userland loader
-Goal: load and run a real guest arm64 binary (e.g. toybox) from the guest tree,
-through the interceptor, WITHOUT execve, so that `ls /system` inside it lists the
-guest's files. Done when that works on the phone the same way the probe did.
-After M1: M2 binder emulation; M3 graphics (boot animation in a window — go/no-go);
-M4 boot to home screen; M5 the P0 identity features.
+## Next
+1. Phone run of the M1 kit (README "M1" section) -> `docs/results/M1.md`.
+2. In-process `execve` (guest exec currently returns ENOSYS): tear down the
+   guest image, load the new one from the SIGSYS handler on a runtime stack,
+   close O_CLOEXEC fds, reset handlers, vfork -> fork. Needed by M2.
+3. M2: guest init + property area (bionic wants root-owned property files ->
+   needs the uid view/metadata table) + binder emulation.
+Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home
+screen; M5 the P0 identity features.
+
+## Local development
+- NDK r27c: `ANDROID_NDK_HOME=... ci/build.sh`.
+- Guest tree: `ci/guest.sh x86_64 WORKDIR` (downloads ~630 MB, checks SHA-1),
+  then `sh tests/m1.sh build/mos-run-host GUEST_DIR`.
+- A launcher built against bionic for Linux testing must be PIE or linked
+  away from 0x200000 (`-static -Wl,--image-base=0x40000000`); NDK
+  `-static-pie` binaries crash on Linux.
 
 ## How to run anything on the phone (no PC)
 Termux (F-Droid/GitHub build, not Play Store). Artifacts download as the bare
@@ -59,10 +80,8 @@ chmod +x <binary> && ./<binary> 2>&1 | tee /storage/emulated/0/Download/out.txt
 ```
 
 ## Repo / session notes
-- Repo: Demonic1594/MultiOS (public). Working branch: claude/probe-and-ci.
+- Repo: Demonic1594/MultiOS (public). Branches: claude/probe-and-ci (M0, PR #1),
+  ccr-b1985c4b-nhun1l (M1, PR #2).
 - Owner preference: NO Claude attribution lines in commits or PRs.
 - PRs: GraphQL is blocked; create via `gh api repos/{o}/{r}/pulls ... -F draft=true`.
-- This session is subscribed to PR #1 (CI/review events wake it).
-- Two attempts to start M1 in this session were halted by a safety classifier
-  before producing output; nothing from them was committed. M1 should be picked
-  up fresh.
+- Commits use the owner's noreply identity (Demonic1594).
