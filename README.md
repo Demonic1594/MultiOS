@@ -4,8 +4,8 @@ A virtual Android phone that runs inside an app on an **unrooted** phone: a full
 guest Android 12 with its own per-VM device identity, location and network,
 for testing apps (including risky ones) in isolation.
 
-Design: [docs/DESIGN.md](docs/DESIGN.md). Status: **milestone M0** (proving the
-core interception technique works on real phones).
+Design: [docs/DESIGN.md](docs/DESIGN.md). Status: **M0 done** ([phone results](docs/results/M0.md)); **M1 next**
+(running a real guest program from the guest system's files).
 
 ## M0: run the probe on your phone (no PC needed)
 
