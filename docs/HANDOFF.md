@@ -27,7 +27,7 @@ Full design: `docs/DESIGN.md`.
   the guest linker loads guest libs through the interceptor. Chroot-like path
   view; /proc/self/exe, readlink, getcwd translated; guest can't touch SIGSYS;
   guest never sees host system properties. Guest fork + in-process exec
-  (handler unmaps the old image, loads the new one; vfork -> fork), so guest
+  (handler unmaps the old image, loads the new one; vfork -> clone(SIGCHLD)), so guest
   shells, pipelines, xargs, #! scripts work. Notes + gaps: `docs/M1.md`.
   - Code: `runtime/` (C; post-jump parts freestanding), `tools/mkguest.py`
     (guest tree from Google's Android 12 emulator images), `tests/m1.sh`.

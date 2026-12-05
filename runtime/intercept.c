@@ -303,8 +303,13 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       a[0] &= ~(long)(CLONE_VM | CLONE_VFORK);
       break;
 #ifdef __x86_64__
+    // As clone(SIGCHLD), the way bionic's fork() does it: Android's x86_64
+    // app seccomp filter traps the legacy fork syscall (bionic's
+    // SECCOMP_ALLOWLIST_APP.TXT allows it on 32-bit only).
     case __NR_vfork:
-      nr = __NR_fork;
+      nr = __NR_clone;
+      a[0] = SIGCHLD;
+      a[1] = a[2] = a[3] = a[4] = a[5] = 0;
       break;
 #endif
 
