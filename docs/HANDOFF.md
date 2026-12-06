@@ -21,7 +21,8 @@ Full design: `docs/DESIGN.md`.
     including raw syscalls that bypass libc. Our filter stacked on Android's app
     filter (Seccomp_filters 1 -> 2). Cost: +931 ns per intercepted call.
 - **M1 (userland loader): DONE in CI and on the phone** (SCG32, all 23
-  checks, from Termux, so `untrusted_app_27`; `docs/results/M1.md`). `mos-run -r ROOT
+  checks, from Termux, so `untrusted_app_27`), and inside an app targeting
+  SDK 37 (`untrusted_app`) on the CI emulator; `docs/results/M1.md`. `mos-run -r ROOT
   /system/bin/toybox ls /system` runs the real Android 12 toybox from a guest
   tree: our ELF loader maps the program + the guest's own linker64 (no execve),
   the guest linker loads guest libs through the interceptor. Chroot-like path
