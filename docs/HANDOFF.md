@@ -91,7 +91,8 @@ Full design: `docs/DESIGN.md`.
     APEXes already flattened).
 - **M2b phase 2 (on to system_server): DONE.** The 32 checks pass on the
   phone (SCG32, inside the test app, commit 8b4b725) and in CI. The SCG32
-  runs no 32-bit programs (its kernel refuses them): the guest stays 64-bit. On the full Android 12 image (uid 10105), the
+  runs no 32-bit programs (its kernel refused one), so the guest is 64-bit
+  only, by decision (DESIGN.md); the one-off check was removed again. On the full Android 12 image (uid 10105), the
   boot reaches `system_server` in 1.75 s; it runs its bootstrap services up
   to `DisplayManagerService`, which waits for SurfaceFlinger (no GPU: M3).
   64 services run, logd, vold, lmkd, keystore2, netd, the HIDL HALs and
@@ -109,8 +110,6 @@ Full design: `docs/DESIGN.md`.
     traps delivered to the guest;
   - `tests/m2b.sh`: 32 checks (stack, fd listing, guest seccomp filter,
     hwservicemanager + lshal);
-  - the test app and kit report whether the phone runs 32-bit programs
-    (`tests/mos32.c`, `lib/ABI/libmos32.so`).
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
@@ -119,8 +118,8 @@ Full design: `docs/DESIGN.md`.
   M2 + M2b on x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and
   the Android 12 emulator (from `adb shell` and from the test app);
   artifacts `probe-android-arm64`, `multios-kit-android-arm64` (Termux kit:
-  32-bit check, M1 + M2 + M2b), `multios-app-android-arm64` (the test app,
-  "MultiOS tests": 32-bit check, M1 + M2 + M2b).
+  M1 + M2 + M2b), `multios-app-android-arm64` (the test app, "MultiOS
+  tests", M1 + M2 + M2b).
 
 ## Decisions already made (see DESIGN.md for rationale)
 - Interception: patched guest bionic (fast path) + seccomp RET_TRAP backstop. No

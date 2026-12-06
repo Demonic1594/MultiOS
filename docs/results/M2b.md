@@ -73,9 +73,9 @@ and M2 (26, ping round trip 94.3 µs) pass in the same run. The new checks:
 **32-bit: the phone runs no 32-bit programs.** Android lists no 32-bit
 ABIs, and the kernel refused the static armv7 program (`libmos32.so`):
 exec failed, and the exec fallback then ran the file as a shell script
-("syntax error: unexpected '84'"). The guest stays 64-bit only; 32-bit apps
-would need a translator. (The app now says so plainly instead of showing
-the shell's error.)
+("syntax error: unexpected '84'"). So the guest is 64-bit only, by
+decision (docs/DESIGN.md), and this one-off check is no longer in the app
+or the kit.
 
 ```
 == 32-bit ==

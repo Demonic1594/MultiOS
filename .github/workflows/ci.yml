@@ -56,7 +56,6 @@ jobs:
           path: |
             build/mos-run-android-arm64
             build/mos-bindertest-android-arm64
-            build/mos32-android-arm
 
   linux-arm64:
     # mos-bindertest (an Android program) comes from the x86_64 job: the NDK
@@ -115,7 +114,6 @@ jobs:
           mkdir kit-out
           cp build/mos-run-android-arm64 kit-out/mos-run
           cp build/mos-bindertest-android-arm64 kit-out/mos-bindertest
-          cp build/mos32-android-arm kit-out/mos32
           cp build/guest-arm64.tar.gz kit/run.sh tests/m1.sh tests/m2.sh tests/m2b.sh kit-out/
           ls -la kit-out
       - uses: actions/cache@v4

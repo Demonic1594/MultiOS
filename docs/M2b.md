@@ -376,7 +376,3 @@ full-tree boot is a manual experiment for now: the tree is about 3 GB.
   `DisplayManagerService` gets its display and the boot goes on.
 - pid 1 and the VM's cgroups (above), so init can stop and restart
   services.
-- 32-bit: the test app and kit report whether the phone runs 32-bit
-  programs at all (`tests/mos32.c`). The SCG32 doesn't: its kernel refuses
-  a 32-bit program, so the guest stays 64-bit only (32-bit apps would need
-  a translator).
