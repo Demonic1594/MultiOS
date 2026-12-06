@@ -4,7 +4,10 @@
 # property area, serves properties and starts its core services,
 # servicemanager and hwservicemanager among them; processes that join the VM
 # (mos-run -a, like `adb shell`) see its properties, its servicemanager and
-# HIDL services. Before that, the kernel behaviour init and zygote rely on,
+# HIDL services, and the VM's goldfish pipe, the emulator HALs' channel to
+# the host (docs/M3.md): init's qemu-props gets the VM's boot properties
+# through it, and the guest's EGL reaches the host's renderer service.
+# Before that, the kernel behaviour init and zygote rely on,
 # as the runtime emulates it for the guest: capabilities, file owners, the
 # signal mask, unix socket names and peer credentials, mounts, kernel
 # tunables, file labels, the main thread's stack, the fds a process sees,
@@ -136,6 +139,25 @@ done
 same "init started hwservicemanager (init.svc.hwservicemanager)" "$state" "running"
 check "HIDL calls through hwservicemanager (lshal; scatter-gather buffers)" \
   "$(vm /system/bin/lshal --neat -i 2>&1)" -F 'android.hidl.manager@1.2::IServiceManager/default'
+
+echo "== The VM's goldfish pipe (M3: the emulator's host half) =="
+bp() { sed -n "s/^$1=//p" "$G/.mos/boot-properties"; }
+i=0 v=
+while [ $i -lt 80 ]; do  # 20 s
+  v=$(vm /system/bin/getprop qemu.sf.lcd_density)
+  [ -n "$v" ] && break
+  sleep 0.25
+  i=$((i + 1))
+done
+same "init's qemu-props set the VM's boot properties, from the pipe (qemud boot-properties)" \
+  "$v $(vm /system/bin/getprop qemu.hw.mainkeys)" "$(bp qemu.sf.lcd_density) $(bp qemu.hw.mainkeys)"
+i=0
+while [ $i -lt 20 ] && ! grep -q "QemuMiscPipe: heartbeat" "$G/.mos/pipe.log" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+check "...and sent the host its heartbeat (QemuMiscPipe)" "$(cat "$G/.mos/pipe.log" 2>&1)" -F "QemuMiscPipe: heartbeat"
+egl=$(vm /data/local/tmp/mos-bindertest egl)
+check "the guest's own EGL (the emulator's) reaches the host's renderer service (opengles)" \
+  "$(cat "$G/.mos/pipe.log" 2>&1; echo "mos-bindertest egl: $egl")" \
+  -E 'mos-bindertest\[[0-9]+\] opengles: client flags 0, first call 10003 \(rcGetGLString\)'
 
 echo "== Power off =="
 kill $boot 2>/dev/null

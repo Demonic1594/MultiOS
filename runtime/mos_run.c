@@ -157,6 +157,20 @@ static void setup_binder(int verbose, int mode) {
   if (verbose) fprintf(stderr, "mos-run: binder broker started, fds %d-%d\n", rt_fd_base, want);
 }
 
+// ---- the goldfish pipe ------------------------------------------------------------
+// A boot starts the VM's pipe server (pipesrv.c: the emulator's host half the
+// guest's emulator HALs talk to). mos-run, the keeper, holds its life line;
+// guest processes don't.
+static int pipe_life = -1;
+
+static void setup_pipe(int verbose) {
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof dir, "%s/.mos", root);
+  pipe_life = rt_pipesrv_start(dir);
+  if (pipe_life < 0) fprintf(stderr, "mos-run: no goldfish pipe: %s\n", strerror(-pipe_life));
+  else if (verbose) fprintf(stderr, "mos-run: pipe server listening in %s\n", dir);
+}
+
 // ---- the VM's processes ---------------------------------------------------------
 // The guest's first process is a child of mos-run, which stays behind as the
 // keeper of the VM's processes: a subreaper, so the guest processes their
@@ -245,6 +259,7 @@ static void start_vm(int boot) {
     keep(top);
   }
   for (size_t k = 0; k < sizeof stop_sigs / sizeof *stop_sigs; k++) signal(stop_sigs[k], SIG_DFL);
+  if (pipe_life >= 0) close(pipe_life);
   prctl(PR_SET_CHILD_SUBREAPER, boot, 0, 0, 0);
   prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);  // the keeper killed: the VM goes too
   if (getppid() != keeper) _exit(127);
@@ -372,6 +387,7 @@ int main(int argc, char **argv) {
   if (vm) fprintf(stderr, "mos-run: no VM state in %s/.mos: %s\n", root, strerror(-vm));
   if (boot && !vm) rt_vm_boot(root);
   setup_binder(verbose, boot ? VM_BOOT : attach ? VM_ATTACH : VM_OWN);
+  if (boot && !vm) setup_pipe(verbose);
   start_vm(boot);
 
   // Before anything of the guest's is mapped: what the runtime keeps across
@@ -397,6 +413,10 @@ int main(int argc, char **argv) {
   char hcwd[PATH_MAX];
   host_path(hcwd, sizeof hcwd, cwd);
   if (chdir(hcwd)) die("guest directory %s: %s", cwd, strerror(errno));
+  // The process's name, as the kernel's exec sets it: the program's file name
+  // (the guest's, as exec.c does for later execs), not the runtime's.
+  const char *base = strrchr(prog, '/');
+  prctl(PR_SET_NAME, base ? base + 1 : prog, 0, 0, 0);
   fflush(NULL);
   if (rt_intercept_install(&g)) die("cannot install the interceptor: %s%s", strerror(errno), "");
   rt_enter(sp, dynamic ? interp.entry : image.entry);

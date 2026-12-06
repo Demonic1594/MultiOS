@@ -110,6 +110,18 @@ Full design: `docs/DESIGN.md`.
     traps delivered to the guest;
   - `tests/m2b.sh`: 32 checks (stack, fd listing, guest seccomp filter,
     hwservicemanager + lshal);
+- **M3 step 1 (the goldfish pipe): DONE on the development machine**
+  (`docs/M3.md`, `docs/results/M3.md`). `open("/dev/goldfish_pipe")` in the
+  guest connects to the VM's pipe server `mos-pipesrv` (`runtime/pipesrv.c`,
+  started by a boot, listening on `.mos/pipe`), which answers
+  `qemud:boot-properties` (from `.mos/boot-properties`, mkguest),
+  `QemuMiscPipe`, `qemud:sensors` (no sensors), `GLProcessPipe`, and records
+  the first `opengles` call (no renderer yet). Log: `.mos/pipe.log`. The VM
+  has no vsock (`connect` gives ENODEV). `tests/m2b.sh` has 35 checks now
+  (init's `qemu-props` sets the boot properties; the guest's EGL reaches
+  `opengles`). On the full image, surfaceflinger's first call reaches the
+  server; it then aborts for want of a renderer. The camera provider 2.4
+  needs `/dev/goldfish_address_space`.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
@@ -138,9 +150,10 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 graphics (plan with prior art and trade-offs: `docs/M3.md`): SurfaceFlinger with a GPU (gralloc, hwcomposer, EGL for the
-   VM in place of the emulator's goldfish ones; gfxstream per DESIGN.md),
-   so `DisplayManagerService` gets its display and the boot goes on.
+1. M3 step 2 (`docs/M3.md`): the renderer behind `opengles` (gfxstream's
+   host renderer on SwiftShader, on the development machine first), so
+   SurfaceFlinger starts and hwcomposer's frames can be saved; settle
+   `goldfish_address_space` and where the renderer runs on the phone.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:

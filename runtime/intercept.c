@@ -150,6 +150,11 @@ static const struct { const char *path; int ctx; } binder_dev[] = {
   {"/dev/vndbinder", MB_CTX_VNDBINDER}, {"/dev/binderfs/binder", MB_CTX_BINDER},
   {"/dev/binderfs/hwbinder", MB_CTX_HWBINDER}, {"/dev/binderfs/vndbinder", MB_CTX_VNDBINDER},
 };
+// The goldfish pipe: the Android emulator HALs' channel to the emulator
+// (docs/M3.md), opened as a connection to the VM's pipe server (pipesrv.c).
+// Other calls on these paths see /dev/null too. (init links qemu_pipe to
+// goldfish_pipe; the link's target is a host path, so both names are here.)
+static const char *const pipe_dev[] = {"/dev/goldfish_pipe", "/dev/qemu_pipe"};
 // What a process's SELinux context (/proc/<pid>/attr/current) reads as. Not
 // the host's (that would give away the app sandbox), and some guest code
 // aborts if it reads nothing (servicemanager's getcon).
@@ -246,6 +251,14 @@ RT_NOSSP static int binder_ctx(const char *p) {
   return -1;
 }
 
+RT_NOSSP static int is_pipe_dev(const char *p) {
+  if (!p || p[0] != '/' || rt_root_fd < 0) return 0;
+  p = strip_lead(p);
+  for (size_t i = 0; i < sizeof pipe_dev / sizeof *pipe_dev; i++)
+    if (seq(p, pipe_dev[i])) return 1;
+  return 0;
+}
+
 // /proc/<...>/attr/<name>: an LSM attribute file.
 RT_NOSSP static int is_lsm_attr(const char *p) {
   if (!p || p[0] != '/') return 0;
@@ -306,7 +319,7 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
   if (virt && is_proc_exe(p)) return G.exe_host;
-  if (virt && binder_ctx(p) >= 0) return "/dev/null";
+  if (virt && (binder_ctx(p) >= 0 || is_pipe_dev(p))) return "/dev/null";
   const char *pre = "", *rest = p;
   for (size_t i = 0; i < sizeof vm_files / sizeof *vm_files; i++)
     if (has_prefix(p, vm_files[i].path)) {
@@ -540,11 +553,14 @@ RT_NOSSP static long getdents_call(long a[6], char *b) {
   }
 }
 
+RT_NOSSP static long pipe_open(long flags, char *b);
+
 // open/openat/creat: the emulated files first, then the mapped path. A
 // non-root guest process owns what it creates (owner.c).
 RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode, char *b) {
   int ctx = binder_ctx(path);
   if (ctx >= 0) return rt_binder_open(ctx, flags);
+  if (is_pipe_dev(path)) return pipe_open(flags, b);
   if (is_lsm_attr(path)) return open_lsm_attr(flags);
   const char *se = in_selinuxfs(path);
   if (se) {
@@ -665,6 +681,29 @@ RT_NOSSP static long sock_name_call(long nr, const long a[6], char *b) {
   return r;
 }
 
+// The goldfish pipe device, opened: a connection to the VM's pipe server.
+// No server (a VM of its own, or one powered off): no device.
+RT_NOSSP static long pipe_open(long flags, char *b) {
+  if (!root_fd_prefix_len) return -ENOENT;
+  long s = rt_syscall(__NR_socket, AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0, 0, 0, 0);
+  if (s < 0) return s;
+  struct sockaddr_un *su = (struct sockaddr_un *)b;
+  su->sun_family = AF_UNIX;
+  mcopy(su->sun_path, root_fd_prefix, root_fd_prefix_len);
+  mcopy(su->sun_path + root_fd_prefix_len, "/.mos/" RT_PIPE_SOCK, sizeof "/.mos/" RT_PIPE_SOCK);
+  long r = rt_syscall(__NR_connect, s, (long)su, sizeof *su, 0, 0, 0);
+  if (r == 0 && (flags & O_NONBLOCK)) r = rt_syscall(__NR_fcntl, s, F_SETFL, O_NONBLOCK, 0, 0, 0);
+  if (r < 0) {
+    rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
+    return r == -ECONNREFUSED ? -ENOENT : r;  // -ENOENT also when nothing listens there
+  }
+  return s;
+}
+
+#ifndef AF_VSOCK
+#define AF_VSOCK 40
+#endif
+
 // bind/connect to a unix socket path: the mapped one, through the root fd if
 // it is in the guest tree. Otherwise, if too long for sun_path, through its
 // directory's fd (/proc/self/fd/N/name). The socket file a non-root process
@@ -672,6 +711,10 @@ RT_NOSSP static long sock_name_call(long nr, const long a[6], char *b) {
 RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2) {
   const struct sockaddr_un *su = (const struct sockaddr_un *)a[1];
   long len = a[2], off = (long)offsetof(struct sockaddr_un, sun_path);
+  // The VM has no vsock (the host's would reach the host's hypervisor
+  // services). The emulator's pipe library tries it first, then opens the
+  // pipe device; ENODEV is what a kernel without a vsock transport says.
+  if (su && len >= 2 && su->sun_family == AF_VSOCK && nr == __NR_connect) return -ENODEV;
   if (!su || len <= off || su->sun_family != AF_UNIX || su->sun_path[0] != '/') return SYSCALL6(nr, a);
   char gp[sizeof su->sun_path + 1];
   long n = len - off;

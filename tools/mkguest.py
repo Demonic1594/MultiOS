@@ -54,6 +54,7 @@ MINIMAL_EXTRAS = (
     "/system/etc/cgroups.json", "/system/etc/task_profiles.json", "/vendor/etc/fstab.*",
     "/sys/module/lowmemorykiller/parameters/*",
     "/*/etc/vintf/*.xml", "/*/etc/vintf/manifest/*.xml",  # the HALs a device has (lshal)
+    "/.mos/boot-properties",  # the pipe server's (BOOT_PROPERTIES_FILE)
 )
 # Empty directories a minimal tree still needs.
 MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev", "/sys/kernel/tracing/events")
@@ -516,6 +517,15 @@ VM_PROPS = {
     "sys.use_memfd": "true",
 }
 VM_PROPS_FILE = "/system/build.prop"  # where VM_PROPS no image file sets go
+# The properties the emulator gives the guest at boot, which the VM's pipe
+# server answers with (qemud boot-properties; the image's qemu-props sets
+# them; docs/M3.md): the screen density (SurfaceFlinger, the framework) and
+# no hardware keys, so the guest shows its navigation bar.
+BOOT_PROPERTIES = {
+    "qemu.sf.lcd_density": "420",
+    "qemu.hw.mainkeys": "0",
+}
+BOOT_PROPERTIES_FILE = "/.mos/boot-properties"
 LMK_PARAMS = "/sys/module/lowmemorykiller/parameters"
 # The guest's tracefs: there, so what checks for it starts (the atrace HAL
 # aborts without it), and empty: no events, nothing traced.
@@ -527,8 +537,8 @@ def vm_config(root):
     files that set them, or added to VM_PROPS_FILE; init.rc's later
     sys.use_memfd too), writable in-kernel low
     memory killer parameters (lmkd then records the framework's targets
-    instead of exiting for want of memory pressure events: docs/M2b.md) and
-    an empty tracefs. Idempotent."""
+    instead of exiting for want of memory pressure events: docs/M2b.md), an
+    empty tracefs and the boot properties of the pipe server. Idempotent."""
     done = []
     for path in sorted(glob.glob(os.path.join(root, "vendor/etc/fstab.*"))):
         with open(path, "w") as f:
@@ -567,6 +577,12 @@ def vm_config(root):
         with open(os.path.join(root, VM_PROPS_FILE.lstrip("/")), "a") as f:
             f.write("\n# MultiOS VM (tools/mkguest.py)\n" + "".join(f"{k}={VM_PROPS[k]}\n" for k in missing))
         done.append(VM_PROPS_FILE)
+    bp = os.path.join(root, BOOT_PROPERTIES_FILE.lstrip("/"))
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    with open(bp, "w") as f:
+        f.write("# The VM's boot properties (tools/mkguest.py), sent over the goldfish pipe\n"
+                + "".join(f"{k}={v}\n" for k, v in BOOT_PROPERTIES.items()))
+    done.append(BOOT_PROPERTIES_FILE)
     lmk = os.path.join(root, LMK_PARAMS.lstrip("/"))
     os.makedirs(lmk, exist_ok=True)
     for name in ("minfree", "adj"):

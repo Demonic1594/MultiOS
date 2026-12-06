@@ -108,6 +108,12 @@ long rt_binder_ioctl(long fd, unsigned long cmd, long arg);
 long rt_binder_mmap(const long a[6]);
 long rt_binder_close(long fd);
 long rt_binder_close_range(unsigned long first, unsigned long last, long flags);
+
+// ---- the goldfish pipe (intercept.c: guest side; pipesrv.c: the server) -------
+// The socket the VM's pipe server listens on, in the tree's .mos/ (named
+// through the root fd by guest processes). The server starts with a boot.
+#define RT_PIPE_SOCK "pipe"
+int rt_pipesrv_start(const char *dir);
 long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range
 void rt_binder_reset(void);  // exec: forget every binder fd
 

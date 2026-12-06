@@ -11,6 +11,9 @@
 //                                and what zygote needs: the main thread's stack, the
 //                                fds it may see, seccomp filters of its own
 //                                (DIR: a writable guest directory); same output
+//   mos-bindertest egl           eglInitialize with the guest's own EGL (the
+//                                emulator's, through the goldfish pipe: tests/m2b.sh
+//                                reads what reached the VM's pipe server)
 //
 // The client checks: lookup through servicemanager, ping, a call with the
 // caller's pid/uid as the driver reports them (also after the caller changes
@@ -693,13 +696,38 @@ static int kernel(void) {
   return fails ? 1 : 0;
 }
 
+// The guest's EGL: libEGL loads the driver ro.hardware.egl names, the
+// emulator's (libEGL_emulation), whose eglInitialize connects to the host's
+// renderer through the goldfish pipe (docs/M3.md). Prints what it returns.
+static int egl(void) {
+  void *h = dlopen("libEGL.so", RTLD_NOW);
+  if (!h) {
+    printf("dlopen libEGL.so: %s\n", dlerror());
+    return 1;
+  }
+  void *(*get_display)(void *) = (void *(*)(void *))dlsym(h, "eglGetDisplay");
+  unsigned (*initialize)(void *, int *, int *) = (unsigned (*)(void *, int *, int *))dlsym(h, "eglInitialize");
+  int (*get_error)(void) = (int (*)(void))dlsym(h, "eglGetError");
+  if (!get_display || !initialize || !get_error) {
+    printf("libEGL.so: missing symbols\n");
+    return 1;
+  }
+  void *d = get_display(NULL);  // EGL_DEFAULT_DISPLAY
+  int major = 0, minor = 0;
+  unsigned ok = initialize(d, &major, &minor);
+  printf("eglGetDisplay %s, eglInitialize %u (error %#x), EGL %d.%d\n", d ? "ok" : "none", ok, get_error(), major,
+         minor);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   self_exe = argv[0];
+  if (argc == 2 && !strcmp(argv[1], "egl")) return egl();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl\n", argv[0]);
     return 2;
   }
   load_platform_api();
