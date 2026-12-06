@@ -27,6 +27,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <signal.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -39,6 +40,7 @@ static void usage(void) {
   fprintf(stderr,
           "usage: mos-run -r GUEST_ROOT [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
           "       mos-run -I GUEST_ROOT LINE...   (the VM's touchscreen: d ID X Y, m ID X Y, u ID, c; w MS waits)\n"
+          "       mos-run -N   (may this process make a user namespace, and a pid namespace in it?)\n"
           "  -r ROOT   guest root directory (default: $MOS_GUEST_ROOT)\n"
           "  -b        boot: PROGRAM is the VM's init (fresh /dev and process table)\n"
           "  -g PROG   with -b: the VM's renderer (a host program: mos-render)\n"
@@ -359,12 +361,46 @@ static void resolve_program(const char *prog, const char *cwd, char *out, size_t
   die("%s: not found in the guest's PATH%s", prog, "");
 }
 
+// What the host lets this process do about a pid namespace of the VM's own,
+// in which init would really be pid 1 (docs/M4.md, "init as the VM's pid
+// 1"): it needs CAP_SYS_ADMIN, which an app could only have in a user
+// namespace of its own. Prints one line; changes nothing here (a child tries).
+static int probe_ns(void) {
+  fflush(NULL);
+  pid_t c = fork();
+  if (c == 0) {
+    char out[256];
+    int n;
+    if (unshare(CLONE_NEWUSER)) {
+      n = snprintf(out, sizeof out, "user namespace: %s\n", strerror(errno));
+    } else if (unshare(CLONE_NEWPID)) {
+      n = snprintf(out, sizeof out, "user namespace: ok; a pid namespace in it: %s\n", strerror(errno));
+    } else {
+      pid_t g = fork();
+      if (g == 0) _exit(getpid() == 1 ? 0 : 1);
+      int st = 0;
+      if (g > 0) waitpid(g, &st, 0);
+      n = snprintf(out, sizeof out, "user namespace: ok; a pid namespace in it: %s\n",
+                   g < 0 ? strerror(errno) : WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "ok, its first process is pid 1" : "made, but its first process isn't pid 1");
+    }
+    if (write(1, out, (size_t)n) < 0) _exit(1);
+    _exit(0);
+  }
+  int st = 0;
+  if (c < 0 || waitpid(c, &st, 0) != c) return 1;
+  if (WIFSIGNALED(st))
+    printf("refused: the child was killed by signal %d%s\n", WTERMSIG(st),
+           WTERMSIG(st) == SIGSYS ? " (SIGSYS: the app's seccomp filter)" : "");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL, *renderer = NULL;
   int verbose = 0, boot = 0, attach = 0, i = 1;
   char *extra_env[64];
   int nextra = 0;
   if (argc >= 3 && !strcmp(argv[1], "-I")) return rt_input_client(argv[2], argc - 3, argv + 3);
+  if (argc == 2 && !strcmp(argv[1], "-N")) return probe_ns();
   for (; i < argc && argv[i][0] == '-'; i++) {
     const char *o = argv[i];
     if (!strcmp(o, "--")) { i++; break; }
@@ -460,6 +496,10 @@ int main(int argc, char **argv) {
   if (boot && !vm) setup_pipe(verbose);
   if (boot && !vm) setup_input(verbose);
   start_vm(boot);
+  // This process becomes the guest's first program: in a boot, init, the
+  // VM's pid 1 (intercept.c). A VM of its own has none; a process that joins
+  // one leaves the record alone.
+  if (!vm && !attach) rt_vm_set_init(boot ? getpid() : 0);
 
   // Before anything of the guest's is mapped: what the runtime keeps across
   // guest execs, and the host's auxv the guest's is built from.

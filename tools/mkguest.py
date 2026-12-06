@@ -857,6 +857,11 @@ def main():
                 if os.path.isfile(hp):
                     files.add("/" + os.path.relpath(hp, root))
         copy_subset(root, out, files, links)
+        # The root's own links (/etc, /bin, /sdcard...), as programs name
+        # those paths (libprocessgroup reads /etc/cgroups.json).
+        for name in sorted(os.listdir(root)):
+            if os.path.islink(os.path.join(root, name)) and not os.path.lexists(os.path.join(out, name)):
+                os.symlink(os.readlink(os.path.join(root, name)), os.path.join(out, name))
         install_standins(out, {g: t for g, t in MINIMAL_STANDINS.items() if g not in files})
         for g, keep in MINIMAL_SLIM.items():
             if g in files:

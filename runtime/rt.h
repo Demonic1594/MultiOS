@@ -86,6 +86,17 @@ void rt_own_unlinked(const uint64_t key[2]);
 // The guest euid/egid of each process, for SO_PEERCRED and the like.
 void rt_vm_publish_cred(long pid, unsigned uid, unsigned gid);
 void rt_vm_peer_cred(long pid, unsigned *uid, unsigned *gid);
+// The VM's pid 1: init's real pid, set as the VM boots (host code; 0: no
+// init), and read by the handler, which shows it to the guest as 1.
+void rt_vm_set_init(long pid);
+long rt_vm_init_pid(void);
+// A pid the guest names, as the host's (1: init), and a host pid as the
+// guest sees it (intercept.c).
+long rt_host_pid(long pid);
+long rt_guest_pid(long pid);
+// From /proc/<pid>/stat: state, parent, start time (clock ticks since boot);
+// any may be NULL. 0 or -1 (owner.c).
+int rt_proc_stat(long pid, char *state, long *ppid, uint64_t *start);
 
 // ---- binder (binder.c: guest side; binderd.c: the broker) ---------------------
 // Runtime-private fds (binder connections, buffers, the control socket) live

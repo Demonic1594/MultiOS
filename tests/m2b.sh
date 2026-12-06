@@ -7,7 +7,8 @@
 # HIDL services, and the VM's goldfish pipe, the emulator HALs' channel to
 # the host (docs/M3.md): init's qemu-props gets the VM's boot properties
 # through it, and the guest's EGL reaches the host's renderer service; and
-# the goldfish address space device, as the gralloc uses it; and the VM's
+# the goldfish address space device, as the gralloc uses it; init as the
+# VM's pid 1, and the cgroups it then sets up for its services; the VM's
 # touchscreen (docs/M4.md), as the guest's getevent sees it, and a tap sent
 # to it with mos-run -I; the VM's bpf maps (pinned, shared between its
 # processes) and programs; and (information only) what netd needs from the
@@ -167,6 +168,30 @@ done
 same "init started hwservicemanager (init.svc.hwservicemanager)" "$state" "running"
 check "HIDL calls through hwservicemanager (lshal; scatter-gather buffers)" \
   "$(vm /system/bin/lshal --neat -i 2>&1)" -F 'android.hidl.manager@1.2::IServiceManager/default'
+# init is the VM's pid 1 (docs/M4.md): libprocessgroup sets the cgroups up
+# only in pid 1, and every service then has a cgroup, which init kills and
+# removes when the service exits.
+echo "  [INFO] a pid namespace of the VM's own (mos-run -N): $("$RUN" -N 2>&1)"
+check "init is the VM's pid 1, as a process that joins sees it (kill -0 1, /proc/1/comm)" \
+  "$(vm /system/bin/sh -c 'kill -0 1 && echo "pid 1 alive:"; cat /proc/1/comm' 2>&1 | tr '\n' ' ')" \
+  -F "pid 1 alive: init "
+same "init set the cgroups up, which it does as pid 1 only (/dev/cgroup_info/cgroup.rc)" \
+  "$(vm /system/bin/toybox stat -c '%a' /dev/cgroup_info/cgroup.rc 2>&1)" "644"
+check "init's services each have a cgroup (cgroup v2: /sys/fs/cgroup/uid_N/pid_N)" \
+  "$(vm /system/bin/sh -c 'echo /sys/fs/cgroup/uid_*/pid_*' 2>&1)" "/sys/fs/cgroup/uid_0/pid_[0-9]"
+smpid=$(vm /system/bin/getprop init.svc_debug_pid.servicemanager)
+same "a running service's cgroup lists it, as libprocessgroup reads its members (servicemanager)" \
+  "$(vm /system/bin/cat "/sys/fs/cgroup/uid_1000/pid_$smpid/cgroup.procs" 2>&1)" "$smpid"
+log=$(cat "$G/.mos/kmsg" 2>&1)
+gone=$(printf '%s\n' "$log" | sed -n "s/.*Service 'apexd-bootstrap' (pid \([0-9]*\)) exited.*/\1/p" | head -1)
+if [ -n "$gone" ] && [ ! -e "$G/sys/fs/cgroup/uid_0/pid_$gone" ] &&
+   printf '%s\n' "$log" | grep -q "Successfully killed process cgroup uid 0 pid $gone " &&
+   ! printf '%s\n' "$log" | grep -q "Failed to kill process cgroup"; then
+  pass "a service that exited: init killed its cgroup at once and removed it (apexd-bootstrap, pid $gone)"
+else
+  fail "a service that exited: init killed its cgroup at once and removed it (apexd-bootstrap, pid $gone)" \
+    "$(printf '%s\n' "$log" | grep -E "process cgroup|apexd-bootstrap" | head -10; ls "$G/sys/fs/cgroup/uid_0" 2>&1)"
+fi
 
 echo "== The VM's goldfish pipe (M3: the emulator's host half) =="
 bp() { sed -n "s/^$1=//p" "$G/.mos/boot-properties"; }
@@ -241,7 +266,7 @@ echo "== The VM's bpf maps (M4 step 2b) =="
 bpf=$(vm /data/local/tmp/mos-bindertest bpf; echo "== exit $?")
 printf '%s\n' "$bpf" | grep -E '^  \[(PASS|FAIL)\]'
 fails=$((fails + $(printf '%s\n' "$bpf" | grep -c '^  \[FAIL\]')))
-if [ "$(printf '%s\n' "$bpf" | grep -c '^  \[PASS\]')" -lt 7 ] || ! printf '%s\n' "$bpf" | grep -qx '== exit 0'; then
+if [ "$(printf '%s\n' "$bpf" | grep -c '^  \[PASS\]')" -lt 8 ] || ! printf '%s\n' "$bpf" | grep -qx '== exit 0'; then
   fail "the VM's bpf maps (mos-bindertest bpf)" "$bpf"
 fi
 

@@ -11,6 +11,7 @@
 #include "binder_proto.h"
 #include "rt.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -27,6 +28,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -104,6 +106,12 @@ static const int trapped[] = {
   __NR_getdents64, __NR_seccomp,
   // netd's and bpfloader's maps (bpf.c)
   __NR_bpf,
+  // the VM's pid 1, init (pid1 below)
+  __NR_getpid, __NR_gettid, __NR_getppid, __NR_kill, __NR_tgkill, __NR_tkill,
+  __NR_rt_sigqueueinfo, __NR_rt_tgsigqueueinfo,
+#ifdef __NR_pidfd_open
+  __NR_pidfd_open,
+#endif
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -112,8 +120,8 @@ static const int trapped[] = {
 #endif
 };
 // Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
-// namespace, prctl's capability options and getsockopt's SO_PEERCRED and
-// SO_PEERSEC.
+// namespace, prctl's capability options, getsockopt's SO_PEERCRED and
+// SO_PEERSEC, socket(PF_KEY) and timerfd_create on the alarm clocks.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
 // Paths that stay on the host: the kernel's views, which the guest shares,
@@ -231,6 +239,21 @@ RT_NOSSP static const char *strip_lead(const char *p) {
   }
 }
 
+// ---- the VM's pid 1 ----------------------------------------------------------
+// init is the VM's pid 1 (docs/M4.md, "init as the VM's pid 1"): libprocessgroup
+// sets the cgroups up only in pid 1, and init's children see parent 1. Only
+// that one number is virtual: the VM's state records init's real pid at boot
+// (owner.c), which shows to the guest as 1, and 1 names it in the calls that
+// name a process; every other process keeps its real pid.
+RT_NOSSP long rt_host_pid(long pid) {
+  long init;
+  return pid == 1 && (init = rt_vm_init_pid()) ? init : pid;
+}
+RT_NOSSP long rt_guest_pid(long pid) {
+  long init = rt_vm_init_pid();
+  return init && pid == init ? 1 : pid;
+}
+
 RT_NOSSP static int seq(const char *a, const char *b);
 // "/proc/self/<f>", "/proc/thread-self/<f>" or "/proc/<our pid>/<f>", for a
 // file f that is the same for every thread of the process.
@@ -242,7 +265,7 @@ RT_NOSSP static int is_proc_self(const char *p, const char *f) {
   long pid = 0;
   if (*p < '0' || *p > '9') return 0;
   while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
-  return *p == '/' && seq(p + 1, f) && pid == rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+  return *p == '/' && seq(p + 1, f) && rt_host_pid(pid) == rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
 }
 RT_NOSSP static int is_proc_exe(const char *p) { return is_proc_self(p, "exe"); }
 
@@ -333,6 +356,21 @@ RT_NOSSP static long selinuxfs_open(const char *rest, long flags) {
 
 // Map one guest path. virt: apply /proc/self/exe virtualization (not for
 // symlink targets). Returns p, buf, G.exe_host, or NULL if too long.
+// /proc/1<rest>: init's /proc, under its real pid.
+RT_NOSSP static const char *proc_init(const char *rest, char *buf, size_t cap) {
+  char d[24];
+  int k = 0;
+  unsigned long v = (unsigned long)rt_vm_init_pid();
+  do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
+  size_t n = slen(rest);
+  if (6 + (size_t)k + n + 1 > cap) return NULL;
+  mcopy(buf, "/proc/", 6);
+  size_t o = 6;
+  while (k) buf[o++] = d[--k];
+  mcopy(buf + o, rest, n + 1);
+  return buf;
+}
+
 RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int virt) {
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
@@ -352,6 +390,7 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
   }
   for (size_t i = 0; i < sizeof guest_sys / sizeof *guest_sys; i++)
     if (has_prefix(p, guest_sys[i])) goto guest;
+  if (has_prefix(p, "/proc/1") && rt_vm_init_pid()) return proc_init(p + 7, buf, cap);
   for (size_t i = 0; i < sizeof host_prefixes / sizeof *host_prefixes; i++)
     if (has_prefix(p, host_prefixes[i])) return p;
 guest:;
@@ -473,13 +512,16 @@ RT_NOSSP static long sysctl_open(const char *path, long flags, long mode, char *
 // main thread's stack by looking that address up in /proc/self/maps (and
 // takes RLIMIT_STACK as its size), and ART protects the stack's lowest page.
 // The kernel's value is the host's stack, which the guest never runs on.
-// Other fields are the kernel's. -ENOSYS: not this file.
+// And the VM's pid 1: in init, pid 1 and parent 0; where the parent is init,
+// parent 1. Other fields are the kernel's. -ENOSYS: not this file.
 RT_NOSSP static long self_stat_open(const char *path, long flags) {
   if (!rt_stack_start || !path || path[0] != '/' || (flags & O_ACCMODE) != O_RDONLY) return -ENOSYS;
   path = strip_lead(path);
   if (!is_proc_self(path, "stat")) return -ENOSYS;
   char in[1024], out[1100];
-  long hfd = rt_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  // "/proc/<pid>/stat" names us (/proc/1 in init): the kernel's file is ours.
+  const char *hp = path[6] >= '0' && path[6] <= '9' ? "/proc/self/stat" : path;
+  long hfd = rt_syscall(__NR_openat, AT_FDCWD, (long)hp, O_RDONLY | O_CLOEXEC, 0, 0, 0);
   if (hfd < 0) return hfd;
   long n = rt_syscall(__NR_read, hfd, (long)in, sizeof in - 1, 0, 0, 0);
   rt_syscall(__NR_close, hfd, 0, 0, 0, 0, 0);
@@ -488,17 +530,29 @@ RT_NOSSP static long self_stat_open(const char *path, long flags) {
   long i = n, o = 0;
   while (i > 0 && in[i - 1] != ')') i--;  // comm may hold ')' and blanks: the last one ends it
   if (!i) return -EIO;
-  mcopy(out, in, (size_t)i);
-  o = i;
+  long init = rt_vm_init_pid(), me = rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+  long c = 0;
+  if (init && me == init) {  // "<pid> (comm)": pid 1
+    out[o++] = '1';
+    while (c < i && in[c] != ' ') c++;
+  }
+  mcopy(out + o, in + c, (size_t)(i - c));
+  o += i - c;
   // Fields after comm: " S ppid ...", startstack is the 26th of them.
   for (int field = 2; i < n; ) {
     if (in[i] == ' ') {
       out[o++] = in[i++];
       field++;
-      if (field == 28) {
+      if (field == 4 || field == 28) {
+        unsigned long v = 0;
+        if (field == 28) {
+          v = rt_stack_start;
+        } else {
+          for (long j = i; j < n && in[j] >= '0' && in[j] <= '9'; j++) v = v * 10 + (unsigned long)(in[j] - '0');
+          v = init && me == init ? 0 : (unsigned long)rt_guest_pid((long)v);
+        }
         char d[24];
         int k = 0;
-        unsigned long v = rt_stack_start;
         do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
         while (k) out[o++] = d[--k];
         while (i < n && in[i] != ' ') i++;
@@ -571,6 +625,136 @@ RT_NOSSP static long getdents_call(long a[6], char *b) {
   }
 }
 
+// ---- the VM's cgroups -----------------------------------------------------------
+// init mounts the hierarchies cgroups.json lists (mount changes nothing here:
+// they are directories of the guest tree, so their files are plain files),
+// and libprocessgroup puts each service and app in a cgroup of its own by
+// writing its pid to the cgroup's cgroup.procs, a plain file that keeps the
+// last pid written. To stop a service or an app it reads the members back
+// and kills them until none is left, then removes the cgroup. So a read
+// lists only the members still alive (not zombies) that were already alive
+// when the file was last written (a pid the kernel has since given to a new
+// process isn't the member's), and removing a cgroup removes its files, as
+// cgroupfs does, unless a member is alive or it has cgroups below it.
+static const char *const cgroup_roots[] = {
+  "/sys/fs/cgroup", "/dev/blkio", "/dev/cpuctl", "/dev/cpuset", "/dev/memcg", "/dev/stune", "/acct",
+};
+// Guest path (absolute) in one of the VM's cgroup hierarchies.
+RT_NOSSP static int in_cgroups(const char *p) {
+  if (!p || p[0] != '/') return 0;
+  p = strip_lead(p);
+  for (size_t i = 0; i < sizeof cgroup_roots / sizeof *cgroup_roots; i++)
+    if (has_prefix(p, cgroup_roots[i])) return 1;
+  return 0;
+}
+RT_NOSSP static int is_members_name(const char *name) { return seq(name, "cgroup.procs") || seq(name, "tasks"); }
+RT_NOSSP static int is_members_file(const char *p) {
+  if (!in_cgroups(p)) return 0;
+  const char *base = p;
+  for (const char *c = p; *c; c++)
+    if (*c == '/') base = c + 1;
+  return is_members_name(base);
+}
+
+// The members a cgroup.procs (or tasks) file lists that are still theirs:
+// "pid\n" each into out (cap bytes), from (dirfd, path) (host). Returns the
+// count, or -errno.
+RT_NOSSP static long live_members(long dirfd, const char *path, char *out, long cap, long *outlen) {
+  char in[4096];
+  long fd = rt_syscall(__NR_openat, dirfd, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return fd;
+  struct stat st;
+  long r = rt_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0);
+  long n = r ? r : rt_syscall(__NR_read, fd, (long)in, sizeof in - 1, 0, 0, 0);
+  rt_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+  if (n < 0) return n;
+  // The file's last write, in clock ticks since boot (USER_HZ, 100 a second),
+  // as /proc/<pid>/stat gives start times; one tick to spare.
+  struct timespec real, boot;
+  rt_syscall(__NR_clock_gettime, CLOCK_REALTIME, (long)&real, 0, 0, 0, 0);
+  rt_syscall(__NR_clock_gettime, CLOCK_BOOTTIME, (long)&boot, 0, 0, 0, 0);
+  long long ns = ((long long)st.st_mtim.tv_sec - real.tv_sec + boot.tv_sec) * 1000000000LL +
+                 (st.st_mtim.tv_nsec - real.tv_nsec + boot.tv_nsec);
+  uint64_t limit = ns > 0 ? (uint64_t)(ns / 10000000LL) + 1 : 0;
+  long count = 0, o = 0;
+  for (long i = 0; i < n;) {
+    while (i < n && (in[i] < '0' || in[i] > '9')) i++;
+    long pid = 0;
+    while (i < n && in[i] >= '0' && in[i] <= '9') pid = pid * 10 + (in[i++] - '0');
+    char state = 0;
+    uint64_t start = 0;
+    if (pid <= 0 || rt_proc_stat(pid, &state, 0, &start) || state == 'Z' || state == 'X' || start > limit)
+      continue;
+    count++;
+    char d[24];
+    int k = 0;
+    long v = pid;
+    do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
+    if (out && o + k + 1 <= cap) {
+      while (k) out[o++] = d[--k];
+      out[o++] = '\n';
+    }
+  }
+  if (outlen) *outlen = o;
+  return count;
+}
+
+// open of a members file for reading: its live members, in a memfd.
+// -ENOSYS: not one.
+RT_NOSSP static long members_open(const char *path, long flags, char *b) {
+  if ((flags & O_ACCMODE) != O_RDONLY || !is_members_file(path)) return -ENOSYS;
+  const char *m = map_path(path, b, BUFSZ, 1);
+  if (!m) return -ENAMETOOLONG;
+  char out[4096];
+  long len = 0, r = live_members(AT_FDCWD, m, out, sizeof out, &len);
+  if (r < 0) return r;
+  long fd = rt_syscall(__NR_memfd_create, (long)"cgroup.procs", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  rt_syscall(__NR_write, fd, (long)out, len, 0, 0, 0);
+  rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+  return fd;
+}
+
+// rmdir of a cgroup (dirfd, path: host, mapped): first its files, as
+// cgroupfs; -EBUSY while a member lives or a cgroup is below it. 0: go on
+// with the rmdir.
+RT_NOSSP static long cgroup_rmdir(long dirfd, const char *path) {
+  long dfd = rt_syscall(__NR_openat, dirfd, (long)path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+  if (dfd < 0) return 0;  // the rmdir says why
+  char d[2048];
+  long r = 0;
+  for (int pass = 0; pass < 2 && !r; pass++) {
+    for (int again = 1; again && !r;) {
+      again = 0;
+      rt_syscall(__NR_lseek, dfd, 0, SEEK_SET, 0, 0, 0);
+      for (long n; !r && (n = rt_syscall(__NR_getdents64, dfd, (long)d, sizeof d, 0, 0, 0)) > 0;) {
+        unsigned short len;
+        for (long off = 0; off < n && !r; off += len) {
+          mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
+          if (!len) break;
+          const char *name = d + off + DIRENT_NAME;
+          unsigned char type = (unsigned char)d[off + DIRENT_RECLEN + 2];
+          if (seq(name, ".") || seq(name, "..")) continue;
+          if (pass == 0) {  // may it go?
+            if (type == DT_DIR) r = -EBUSY;
+            else if (is_members_name(name) && live_members(dfd, name, 0, 0, 0) > 0) r = -EBUSY;
+            continue;
+          }
+          uint64_t key[2];
+          int k = rt_own_unlinking(dfd, name, key);
+          if (rt_syscall(__NR_unlinkat, dfd, (long)name, 0, 0, 0, 0) == 0) {
+            if (k) rt_own_unlinked(key);
+            again = 1;
+          }
+        }
+      }
+      if (pass == 0) break;
+    }
+  }
+  rt_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+  return r;
+}
+
 RT_NOSSP static long pipe_open(long flags, char *b);
 RT_NOSSP static int is_input_path(const char *p);
 RT_NOSSP static long input_open(const char *m, long flags, char *b);
@@ -591,6 +775,8 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   long sc = sysctl_open(path, flags, mode, b);
   if (sc != -ENOSYS) return sc;
   sc = self_stat_open(path, flags);
+  if (sc != -ENOSYS) return sc;
+  sc = members_open(path, flags, b);
   if (sc != -ENOSYS) return sc;
   if (is_kmsg(path) && (flags & O_ACCMODE) != O_RDONLY) {  // one record per write, as the kernel's
     // (and never emptied: a character device ignores O_TRUNC, which a shell's
@@ -849,10 +1035,12 @@ RT_NOSSP static long peer_opt(const long a[6]) {
 // runtime's fds sit below the open-file limit, which therefore can't drop
 // under them.
 #define CAP_SYS_ADMIN_ 21
+#define CAP_WAKE_ALARM_ 35
 #define CAP_SYS_NICE_ 23
 #define CAP_SYS_RESOURCE_ 24
 RT_NOSSP static long rlimit_call(long nr, long a[6], char *b) {
   int res_arg = nr == __NR_prlimit64 ? 1 : 0, lim_arg = res_arg + 1;
+  if (nr == __NR_prlimit64) a[0] = rt_host_pid(a[0]);
   if (nr == __NR_prlimit64 && a[0] && a[0] != rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0)) return SYSCALL6(nr, a);
   long old_arg = nr == __NR_getrlimit ? 1 : nr == __NR_prlimit64 ? 3 : -1;
   if (nr != __NR_getrlimit && a[lim_arg] && a[res_arg] == RLIMIT_NOFILE && rt_binder_ctl >= 0) {
@@ -954,6 +1142,43 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       return rt_cred_call(nr, a);
     case __NR_seccomp:
       return guest_filter(nr, a);
+    // The VM's pid 1 (above): init's real pid reads as 1, and 1 names init.
+    // In init's main thread the tid is its pid; its other threads keep theirs.
+    case __NR_getpid: case __NR_gettid:
+      return rt_guest_pid(SYSCALL6(nr, a));
+    case __NR_getppid: {
+      long init = rt_vm_init_pid();
+      if (init && rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0) == init) return 0;
+      return rt_guest_pid(SYSCALL6(nr, a));
+    }
+    case __NR_kill: case __NR_tkill: case __NR_rt_sigqueueinfo:
+#ifdef __NR_pidfd_open
+    case __NR_pidfd_open:
+#endif
+      a[0] = rt_host_pid(a[0]);  // kill(-1): still every process of the app's
+      break;
+    case __NR_tgkill: case __NR_rt_tgsigqueueinfo:
+      a[0] = rt_host_pid(a[0]);
+      a[1] = rt_host_pid(a[1]);
+      break;
+    // socket(PF_KEY), the only one trapped: netd opens one and closes it at
+    // once, only to wait for the kernel's synchronize_rcu() when it swaps
+    // its traffic statistics maps (an app may not open one). The VM's bpf
+    // programs never run (bpf.c), so there is nothing to wait for: a socket
+    // that does nothing stands in.
+    case __NR_socket:
+      return rt_syscall(__NR_socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, 0, 0, 0);
+    // timerfd_create on an alarm clock, the only ones trapped: AlarmManager
+    // (system_server, which has CAP_WAKE_ALARM) arms its alarms on them. They
+    // tell the time as CLOCK_REALTIME and CLOCK_BOOTTIME do and differ only in
+    // waking a suspended device, which a VM has no use for; the app may not
+    // have them: their clocks stand in.
+    case __NR_timerfd_create: {
+      long r = SYSCALL6(nr, a);
+      if (r != -EPERM || !rt_cred_capable(CAP_WAKE_ALARM_)) return r;
+      a[0] = a[0] == CLOCK_REALTIME_ALARM ? CLOCK_REALTIME : CLOCK_BOOTTIME;
+      break;
+    }
     case __NR_bpf:
       return rt_bpf(a[0], a[1], a[2]);
     // fds in the runtime's range (the filter traps these calls only for them)
@@ -1099,9 +1324,12 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       MAP_TARGET(0, b1);
       MAP(2, b2);
       return with_create(nr, a, a[1], (const char *)a[2]);
-    case __NR_unlinkat:
+    case __NR_unlinkat: {
+      int cg = (a[2] & AT_REMOVEDIR) && in_cgroups((const char *)a[1]);
       MAP(1, b1);
-      return with_unlink(nr, a, a[0], (const char *)a[1]);
+      long r = cg ? cgroup_rmdir(a[0], (const char *)a[1]) : 0;
+      return r ? r : with_unlink(nr, a, a[0], (const char *)a[1]);
+    }
     case __NR_renameat2:
 #ifdef __NR_renameat
     case __NR_renameat:
@@ -1139,11 +1367,17 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       return getdents_call(a, b1);
     case __NR_getrlimit: case __NR_setrlimit: case __NR_prlimit64:
       return rlimit_call(nr, a, b1);
+    // Priorities: init.rc raises RLIMIT_NICE to 40 for every process (setrlimit
+    // above pretends it did), which lets any process raise its threads'
+    // priority (HandlerThread does): what the host's limit refuses (EACCES)
+    // succeeds without effect, as do other processes' with CAP_SYS_NICE.
     case __NR_setpriority: {
+      if (a[0] == 0 /* PRIO_PROCESS */) a[1] = rt_host_pid(a[1]);
       long r = SYSCALL6(nr, a);
-      return (r == -EACCES || r == -EPERM) && rt_cred_capable(CAP_SYS_NICE_) ? 0 : r;
+      return r == -EACCES || (r == -EPERM && rt_cred_capable(CAP_SYS_NICE_)) ? 0 : r;
     }
     case __NR_ioprio_set: {
+      if (a[0] == 1 /* IOPRIO_WHO_PROCESS */) a[1] = rt_host_pid(a[1]);
       long r = SYSCALL6(nr, a);
       return r == -EPERM && (rt_cred_capable(CAP_SYS_ADMIN_) || rt_cred_capable(CAP_SYS_NICE_)) ? 0 : r;
     }
@@ -1194,9 +1428,12 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_mkdir: case __NR_mknod:
       MAP(0, b1);
       return with_create(nr, a, AT_FDCWD, (const char *)a[0]);
-    case __NR_unlink: case __NR_rmdir:
+    case __NR_unlink: case __NR_rmdir: {
+      int cg = nr == __NR_rmdir && in_cgroups((const char *)a[0]);
       MAP(0, b1);
-      return with_unlink(nr, a, AT_FDCWD, (const char *)a[0]);
+      long r = cg ? cgroup_rmdir(AT_FDCWD, (const char *)a[0]) : 0;
+      return r ? r : with_unlink(nr, a, AT_FDCWD, (const char *)a[0]);
+    }
     case __NR_readlink:
       return do_readlink(AT_FDCWD, (const char *)a[0], (char *)a[1], a[2], b1, b2);
     case __NR_rename:
@@ -1358,6 +1595,15 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(2));
   JEQ(SO_PEERCRED, TO_CHECK, 0);
   JEQ(SO_PEERSEC, TO_CHECK, TO_ALLOW);
+  // socket(): PF_KEY (see dispatch).
+  JEQ(__NR_socket, 0, 2);
+  LD(ARG_LO(0));
+  JEQ(AF_KEY, TO_CHECK, TO_ALLOW);
+  // timerfd_create(): the alarm clocks (see dispatch).
+  JEQ(__NR_timerfd_create, 0, 3);
+  LD(ARG_LO(0));
+  JEQ(CLOCK_REALTIME_ALARM, TO_CHECK, 0);
+  JEQ(CLOCK_BOOTTIME_ALARM, TO_CHECK, TO_ALLOW);
   // ioctl(): on the runtime's fds (binder), and in a VM with the goldfish
   // address space's commands on any fd (its fds are memfds of the guest's:
   // asdev.c) and the evdev ones, type 'E' (the VM's input devices are

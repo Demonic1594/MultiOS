@@ -71,11 +71,14 @@
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_log.h>
 #include <linux/netlink.h>
+#include <linux/pfkeyv2.h>
 #include <linux/rtnetlink.h>
 #include <linux/sock_diag.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/time.h>
+#include <sys/timerfd.h>
 #include <sys/vfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -615,6 +618,28 @@ static void guest_seccomp(void *arg) {
          "a seccomp filter of the guest's own: it decides for the guest, not for the runtime", d);
 }
 
+// AlarmManager's timers (system_server): a timerfd on each alarm clock, which
+// takes CAP_WAKE_ALARM; without them it falls back to a path that crashes
+// system_server on the first alarm with a listener.
+static void alarm_timers(void) {
+  char d[256];
+  int fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+  int fe = fd < 0 ? errno : 0;
+  int fr = timerfd_create(CLOCK_REALTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+  struct itimerspec its = {.it_value = {.tv_nsec = 10 * 1000 * 1000}};
+  int set = fd >= 0 ? timerfd_settime(fd, 0, &its, NULL) : -1;
+  uint64_t n = 0;
+  struct pollfd pf = {.fd = fd, .events = POLLIN};
+  int pr = fd >= 0 ? poll(&pf, 1, 1000) : -1;
+  ssize_t rd = pr == 1 ? read(fd, &n, sizeof n) : -1;
+  snprintf(d, sizeof d, "boot time alarm %s, real time alarm %s; armed for 10 ms %d, fired %d, expirations %llu",
+           fd >= 0 ? "ok" : strerror(fe), fr >= 0 ? "ok" : strerror(errno), set, pr, (unsigned long long)n);
+  result(fd >= 0 && fr >= 0 && set == 0 && pr == 1 && rd == sizeof n && n == 1,
+         "alarm timers, as AlarmManager arms them (timerfd on the alarm clocks, with CAP_WAKE_ALARM)", d);
+  if (fd >= 0) close(fd);
+  if (fr >= 0) close(fr);
+}
+
 static int kernel(void) {
   char d[512], p1[256], p2[256], own[64], own2[64];
   uint64_t eff = caps(0), prm = caps(1), inh = caps(2);
@@ -723,6 +748,7 @@ static int kernel(void) {
   main_stack();
   own_fds();
   in_child(guest_seccomp, NULL);
+  alarm_timers();
   return fails ? 1 : 0;
 }
 
@@ -1078,6 +1104,16 @@ static int bpf_check(void) {
   if (again >= 0) close((int)again);
   if (prog >= 0) close((int)prog);
   unlink(ppin);
+
+  // netd swaps its traffic statistics maps and then waits for the programs
+  // using the old one: it opens a PF_KEY socket and closes it, as the
+  // kernel's close of one calls synchronize_rcu() (BpfUtils.cpp). An error
+  // there is an exception in system_server.
+  int pk = socket(AF_KEY, SOCK_RAW | SOCK_CLOEXEC, PF_KEY_V2);
+  int pke = pk < 0 ? errno : 0;
+  int pkc = pk >= 0 ? close(pk) : -1;
+  snprintf(d, sizeof d, "socket %s, close %d", pk >= 0 ? "ok" : strerror(pke), pkc);
+  result(pk >= 0 && pkc == 0, "netd's wait after a map swap (a PF_KEY socket, opened and closed)", d);
   return fails != 0;
 }
 

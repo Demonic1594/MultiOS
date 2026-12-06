@@ -218,7 +218,7 @@ RT_NOSSP static long capset_(long hp, long dp) {
   if (!h) return -EFAULT;
   int n = cap_words(h);
   if (n < 0) return n;
-  if (h->pid && h->pid != rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0)) return -EPERM;
+  if (h->pid && rt_host_pid(h->pid) != rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0)) return -EPERM;
   if (!dp) return -EFAULT;
   const struct cap_data *d = (const struct cap_data *)dp;
   uint64_t eff = 0, prm = 0, inh = 0;

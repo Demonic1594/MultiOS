@@ -51,8 +51,8 @@ struct cred_ent {
 struct vmstate {
   uint32_t magic, version;
   uint64_t root_dev, root_ino;
-  int32_t lock;  // tid of the writer holding it, or 0
-  uint32_t pad;
+  int32_t lock;      // tid of the writer holding it, or 0
+  int32_t init_pid;  // the real pid of the VM's init (its pid 1), or 0
   struct own_ent own[OWN_N];
   struct cred_ent cred[CRED_N];
 };
@@ -320,8 +320,9 @@ RT_NOSSP void rt_own_unlinked(const uint64_t key[2]) { own_set(key[0], key[1], 0
 // peer that never changed them has its nearest recorded ancestor's, or root's.
 
 // From /proc/<pid>/stat ("pid (comm) state ppid ... starttime ..."): the
-// parent and the start time (field 22). Returns 0 or -1.
-RT_NOSSP static int proc_stat(long pid, long *ppid, uint64_t *start) {
+// state, the parent and the start time (field 22, clock ticks since boot).
+// Returns 0 or -1.
+RT_NOSSP int rt_proc_stat(long pid, char *state, long *ppid, uint64_t *start) {
   char path[32] = "/proc/", buf[1024], digits[16];
   int n = 6, k = 0;
   for (long v = pid; v; v /= 10) digits[k++] = (char)('0' + v % 10);
@@ -338,8 +339,9 @@ RT_NOSSP static int proc_stat(long pid, long *ppid, uint64_t *start) {
   if (i == 0 || i + 3 >= len) return -1;
   const char *c = buf + i + 1;  // " S ppid ..."
   uint64_t field[22];
-  int f = 3;  // the next field's number
+  int f = 4;  // the next field's number, after the state (3)
   while (*c == ' ') c++;
+  if (state) *state = *c;
   while (*c && *c != ' ') c++;  // the state
   for (; f <= 22 && *c; f++) {
     while (*c == ' ') c++;
@@ -351,10 +353,18 @@ RT_NOSSP static int proc_stat(long pid, long *ppid, uint64_t *start) {
     while (*c && *c != ' ') c++;
   }
   if (f <= 22) return -1;
-  *ppid = (long)field[3];
-  *start = field[21];
+  if (ppid) *ppid = (long)field[3];
+  if (start) *start = field[21];
   return 0;
 }
+RT_NOSSP static int proc_stat(long pid, long *ppid, uint64_t *start) { return rt_proc_stat(pid, 0, ppid, start); }
+
+// The VM's pid 1 (intercept.c): init's real pid, recorded when the VM boots
+// (host code); 0 in a VM run without init.
+void rt_vm_set_init(long pid) {
+  if (V) __atomic_store_n(&V->init_pid, (int32_t)pid, __ATOMIC_RELEASE);
+}
+RT_NOSSP long rt_vm_init_pid(void) { return V ? __atomic_load_n(&V->init_pid, __ATOMIC_ACQUIRE) : 0; }
 
 RT_NOSSP void rt_vm_publish_cred(long pid, unsigned uid, unsigned gid) {
   long ppid;
