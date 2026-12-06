@@ -1,11 +1,18 @@
 // mos-run: start a guest program from a guest root, without execve.
 //
-//   mos-run -r GUEST_ROOT [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...
+//   mos-run -r GUEST_ROOT [-b|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...
 //
 // PROGRAM is a guest path (e.g. /system/bin/toybox). It is mapped by our own
 // ELF loader together with its interpreter (the guest's /system/bin/linker64),
 // which then loads the guest's libraries through the interceptor, so the whole
-// process sees the guest tree as "/". /proc, /sys and /dev stay the host's.
+// process sees the guest tree as "/". /proc and /sys stay the host's; /dev is
+// the guest's except the host device nodes that work the same in a VM
+// (intercept.c). With -b, PROGRAM is the VM's init (/system/bin/init
+// second_stage): the VM boots, with an empty /dev and process table.
+//
+// With -a, PROGRAM joins the VM running in GUEST_ROOT (its binder, as
+// `adb shell` would). mos-run stays behind as the keeper of the guest
+// processes it starts (keep()).
 #define _GNU_SOURCE
 #include "rt.h"
 
@@ -15,14 +22,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: mos-run -r GUEST_ROOT [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
+          "usage: mos-run -r GUEST_ROOT [-b|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
           "  -r ROOT   guest root directory (default: $MOS_GUEST_ROOT)\n"
+          "  -b        boot: PROGRAM is the VM's init (fresh /dev and process table)\n"
+          "  -a        attach: run PROGRAM in the VM running in ROOT (booted with -b)\n"
           "  -C DIR    guest working directory (default: /)\n"
           "  -e N=V    set a guest environment variable (repeatable)\n"
           "  -0 ARGV0  argv[0] for the program (default: PROGRAM)\n"
@@ -90,11 +105,29 @@ static const char *env_get(const char *name) {
 }
 
 // ---- binder -------------------------------------------------------------------
-// Start the VM's binder broker and give the guest its end of the control
-// socket, at the top of the runtime's fd range, inherited by every guest
-// process (not close-on-exec). The range sits below the soft RLIMIT_NOFILE,
-// raised to 2048 if it is lower (and the hard limit allows).
-static void setup_binder(int verbose) {
+// The guest's end of the control socket to the VM's binder broker, at the
+// top of the runtime's fd range, inherited by every guest process (not
+// close-on-exec). The range sits below the soft RLIMIT_NOFILE, raised to 2048
+// if it is lower (and the hard limit allows). The broker is a new one, which
+// in a boot also lets processes join the VM (listening in .mos/), or, to join
+// (attach), the running VM's.
+enum { VM_OWN, VM_BOOT, VM_ATTACH };
+
+static int join_vm(void) {
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof dir, "%s/.mos", root);
+  int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int dfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (s < 0 || dfd < 0) return -errno;
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/binder", dfd);
+  int r = connect(s, (struct sockaddr *)&a, sizeof a) ? -errno : s;
+  close(dfd);
+  if (r < 0) close(s);
+  return r;
+}
+
+static void setup_binder(int verbose, int mode) {
   struct rlimit rl;
   if (getrlimit(RLIMIT_NOFILE, &rl)) return;
   if (rl.rlim_cur < 2048 && rl.rlim_max > rl.rlim_cur) {
@@ -107,7 +140,10 @@ static void setup_binder(int verbose) {
     return;
   }
   rt_fd_base = rl.rlim_cur >= 2048 ? 1536 : (int)rl.rlim_cur - RT_FD_SPAN;
-  int ctl = rt_binderd_start();
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof dir, "%s/.mos", root);
+  int ctl = mode == VM_ATTACH ? join_vm() : rt_binderd_start(mode == VM_BOOT ? dir : NULL);
+  if (ctl < 0 && mode == VM_ATTACH) die("no VM is running in %s: %s", root, strerror(-ctl));
   int want = rt_fd_base + RT_FD_SPAN - 1;
   if (ctl < 0 || dup2(ctl, want) != want) {
     fprintf(stderr, "mos-run: no binder: cannot start the broker: %s\n", strerror(ctl < 0 ? -ctl : errno));
@@ -115,7 +151,103 @@ static void setup_binder(int verbose) {
   }
   close(ctl);
   rt_binder_ctl = want;
+  int rfd = open(*root ? root : "/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (rfd >= 0 && dup2(rfd, want - 1) == want - 1) rt_root_fd = want - 1;
+  if (rfd >= 0) close(rfd);
   if (verbose) fprintf(stderr, "mos-run: binder broker started, fds %d-%d\n", rt_fd_base, want);
+}
+
+// ---- the VM's processes ---------------------------------------------------------
+// The guest's first process is a child of mos-run, which stays behind as the
+// keeper of the VM's processes: a subreaper, so the guest processes their
+// parents leave behind become its children instead of escaping to the
+// host's init, and once the first process exits, or mos-run is told to stop
+// (SIGTERM, SIGINT, SIGHUP, SIGQUIT), every guest process left is killed: the
+// VM powers off. mos-run then exits as the first process did. In a boot (-b)
+// the first process, init, is a subreaper too, so it reaps the orphans of
+// its services as init does on a device.
+static volatile sig_atomic_t stop_sig;
+static void on_stop(int sig) { stop_sig = sig; }
+static const int stop_sigs[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
+
+// Kill and reap every child, and the orphans that become children as their
+// parents die, until none is left (or ~10 s).
+static void kill_children(void) {
+  pid_t self = getpid();
+  for (int round = 0; round < 1000; round++) {
+    int found = 0;
+    DIR *d = opendir("/proc");
+    struct dirent *e;
+    while (d && (e = readdir(d))) {
+      char path[300], buf[512];
+      if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+      snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+      int fd = open(path, O_RDONLY | O_CLOEXEC);
+      if (fd < 0) continue;
+      ssize_t n = read(fd, buf, sizeof buf - 1);
+      close(fd);
+      if (n <= 0) continue;
+      buf[n] = 0;
+      char *c = strrchr(buf, ')');
+      int ppid;
+      if (c && sscanf(c + 1, " %*c %d", &ppid) == 1 && ppid == self) {
+        kill(atoi(e->d_name), SIGKILL);
+        found = 1;
+      }
+    }
+    if (d) closedir(d);
+    pid_t p;
+    while ((p = waitpid(-1, NULL, WNOHANG)) > 0) {
+    }
+    if (!found && p < 0 && errno == ECHILD) return;
+    usleep(10000);
+  }
+}
+
+static void keep(pid_t top) {
+  int st = 0;
+  for (;;) {
+    int s;
+    pid_t p = waitpid(-1, &s, 0);
+    if (p == top) {
+      st = s;
+      break;
+    }
+    if (p < 0 && errno == EINTR) {
+      if (stop_sig) break;
+      continue;
+    }
+    if (p < 0) break;
+  }
+  kill_children();
+  int sig = stop_sig ? stop_sig : WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+  if (sig) {
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+  }
+  _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 1);
+}
+
+// Fork the guest's first process; the caller (mos-run) becomes its keeper and
+// never returns from here.
+static void start_vm(int boot) {
+  prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_stop;
+  for (size_t k = 0; k < sizeof stop_sigs / sizeof *stop_sigs; k++) sigaction(stop_sigs[k], &sa, NULL);
+  fflush(NULL);
+  pid_t keeper = getpid(), top = fork();
+  if (top < 0) die("fork: %s%s", strerror(errno), "");
+  if (top > 0) {
+    if (rt_binder_ctl >= 0) close(rt_binder_ctl);  // the broker goes when the guest does
+    keep(top);
+  }
+  for (size_t k = 0; k < sizeof stop_sigs / sizeof *stop_sigs; k++) signal(stop_sigs[k], SIG_DFL);
+  prctl(PR_SET_CHILD_SUBREAPER, boot, 0, 0, 0);
+  prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);  // the keeper killed: the VM goes too
+  if (getppid() != keeper) _exit(127);
 }
 
 // ---- program lookup -----------------------------------------------------------
@@ -147,13 +279,15 @@ static void resolve_program(const char *prog, const char *cwd, char *out, size_t
 
 int main(int argc, char **argv) {
   const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL;
-  int verbose = 0, i = 1;
+  int verbose = 0, boot = 0, attach = 0, i = 1;
   char *extra_env[64];
   int nextra = 0;
   for (; i < argc && argv[i][0] == '-'; i++) {
     const char *o = argv[i];
     if (!strcmp(o, "--")) { i++; break; }
     if (!strcmp(o, "-v")) { verbose = 1; continue; }
+    if (!strcmp(o, "-b")) { boot = 1; continue; }
+    if (!strcmp(o, "-a")) { attach = 1; continue; }
     if (i + 1 >= argc) usage();
     if (!strcmp(o, "-r")) root_arg = argv[++i];
     else if (!strcmp(o, "-C")) cwd = argv[++i];
@@ -161,7 +295,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "-e") && nextra < 64) extra_env[nextra++] = argv[++i];
     else usage();
   }
-  if (i >= argc || !root_arg) usage();
+  if (i >= argc || !root_arg || (boot && attach)) usage();
   if (cwd[0] != '/') die("-C wants an absolute guest path, not %s%s", cwd, "");
 
   char rootbuf[PATH_MAX];
@@ -232,7 +366,13 @@ int main(int argc, char **argv) {
   snprintf(g.exe_host, sizeof g.exe_host, "%s", real);
   snprintf(g.exe_guest, sizeof g.exe_guest, "%s", real + root_len);
 
-  setup_binder(verbose);
+  // The VM's shared state (file owners, credentials by pid): mapped before
+  // rt_exec_init, so guest execs keep it.
+  int vm = rt_vm_setup(root);
+  if (vm) fprintf(stderr, "mos-run: no VM state in %s/.mos: %s\n", root, strerror(-vm));
+  if (boot && !vm) rt_vm_boot(root);
+  setup_binder(verbose, boot ? VM_BOOT : attach ? VM_ATTACH : VM_OWN);
+  start_vm(boot);
 
   // Before anything of the guest's is mapped: what the runtime keeps across
   // guest execs, and the host's auxv the guest's is built from.

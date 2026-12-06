@@ -30,6 +30,7 @@
 
 int rt_fd_base = 1536;
 int rt_binder_ctl = -1;
+int rt_root_fd = -1;
 
 #define ALIGN8(x) (((x) + 7) & ~(size_t)7)
 #define MAX_PROC 16
@@ -105,7 +106,7 @@ RT_NOSSP static struct bthread *find_thread(long fd, long tid) {
 // A runtime-private fd: the control socket, another thread's connection, a
 // receive buffer.
 RT_NOSSP static int is_private(long fd) {
-  if (fd == rt_binder_ctl) return 1;
+  if (fd == rt_binder_ctl || fd == rt_root_fd) return 1;
   for (int i = 0; i < MAX_THREAD; i++)
     if (threads[i].fd && threads[i].sock == fd && threads[i].sock != threads[i].fd) return 1;
   for (int i = 0; i < MAX_PROC; i++)

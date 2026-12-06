@@ -18,10 +18,15 @@
 #include <linux/seccomp.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -30,6 +35,15 @@
 #endif
 #ifndef SECCOMP_RET_KILL_PROCESS
 #define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)
+#endif
+#ifndef SO_PEERSEC
+#define SO_PEERSEC 31
+#endif
+#ifndef SO_DOMAIN
+#define SO_DOMAIN 39
 #endif
 
 // SECCOMP_RET_DATA we attach to our traps; the kernel hands it back in
@@ -53,7 +67,7 @@ static const int x86_args[6] = {REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_
 // Syscalls we trap. Every entry must be handled in dispatch().
 static const int trapped[] = {
   // Hot first: the filter is a linear scan.
-  __NR_openat, __NR_newfstatat, __NR_faccessat, __NR_readlinkat,
+  __NR_openat, __NR_newfstatat, __NR_fstat, __NR_faccessat, __NR_readlinkat,
   __NR_rt_sigprocmask, __NR_rt_sigaction, __NR_getcwd,
 #ifdef __NR_statx
   __NR_statx,
@@ -81,7 +95,12 @@ static const int trapped[] = {
   __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid,
   __NR_getresgid, __NR_getgroups, __NR_setuid, __NR_setgid, __NR_setreuid,
   __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setgroups,
-  __NR_setfsuid, __NR_setfsgid,
+  __NR_setfsuid, __NR_setfsgid, __NR_capget, __NR_capset,
+  // what init does as root (docs/M2b.md)
+  __NR_fchown, __NR_fgetxattr, __NR_fsetxattr, __NR_fremovexattr, __NR_mount,
+  __NR_umount2, __NR_unshare, __NR_setns, __NR_bind, __NR_connect,
+  __NR_getsockname, __NR_getpeername, __NR_accept, __NR_accept4,
+  __NR_setrlimit, __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -89,22 +108,39 @@ static const int trapped[] = {
   __NR_mknod, __NR_uselib, __NR_vfork,
 #endif
 };
-// Also trapped, by a separate rule: clone() with CLONE_VFORK.
+// Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
+// namespace, prctl's capability options and getsockopt's SO_PEERCRED and
+// SO_PEERSEC.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
-// Paths that stay on the host: the kernel's views, which the guest shares...
-static const char *const host_prefixes[] = {"/proc", "/sys", "/dev"};
-// ...except the parts that are Android userspace, which belong to the guest:
-// its system properties, init's sockets (property service, logd...) and
-// binder (emulated: see binder_dev). Until the runtime provides them they
-// simply don't exist; the guest must never read the host's properties or
-// reach the host's services. /sys/fs/selinux is the guest's too: a view
-// tools/mkguest.py writes into the guest tree (SELinux present, permissive,
-// allowing everything; the host's policy is not the guest's), completed by
-// selinuxfs_open() and the statfs magic below.
-static const char *const guest_dev[] = {
-  "/dev/__properties__", "/dev/socket", "/dev/binder", "/dev/hwbinder",
-  "/dev/vndbinder", "/dev/binderfs", "/sys/fs/selinux",
+// Paths that stay on the host: the kernel's views, which the guest shares,
+// except /sys/fs/selinux: the guest's, a view tools/mkguest.py writes into the
+// guest tree (SELinux present, permissive, allowing everything; the host's
+// policy is not the guest's), completed by selinuxfs_open() and the statfs
+// magic below.
+static const char *const host_prefixes[] = {"/proc", "/sys"};
+// /dev is the guest's (the tree's dev/, emptied at boot like the tmpfs it is
+// on a device): Android userspace fills it, init with the property area
+// (/dev/__properties__) and its services' sockets (/dev/socket), and the
+// guest must never read the host's properties or reach the host's services.
+// Binder is emulated (binder_dev). The device nodes that are the same inside
+// a VM stay the host's:
+static const char *const host_dev[] = {
+  "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty",
+  "/dev/ptmx", "/dev/pts", "/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr",
+  "/dev/ashmem",
+};
+// Kernel files whose contents belong to the VM (its kernel would have its
+// own), in the tree's .mos/: the kernel log init and its services write
+// (/dev/kmsg; a file the writers append to), and the boot configuration
+// init reads: command line, bootconfig, device tree (mkguest writes the
+// command line). The host's would give away the real device.
+static const struct { const char *path, *vm; } vm_files[] = {
+  {"/dev/kmsg", "/.mos/kmsg"},
+  {"/proc/cmdline", "/.mos/proc/cmdline"},
+  {"/proc/bootconfig", "/.mos/proc/bootconfig"},
+  {"/proc/device-tree", "/.mos/proc/device-tree"},
+  {"/sys/firmware/devicetree/base", "/.mos/proc/device-tree"},
 };
 // The binder devices, opened through the binder emulation (binder.c). Other
 // calls on these paths (stat, access) see /dev/null, a character device.
@@ -260,17 +296,31 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
   p = strip_lead(p);
   if (virt && is_proc_exe(p)) return G.exe_host;
   if (virt && binder_ctx(p) >= 0) return "/dev/null";
-  int guest = 0;
-  for (size_t i = 0; i < sizeof guest_dev / sizeof *guest_dev; i++)
-    if (has_prefix(p, guest_dev[i])) guest = 1;
-  for (size_t i = 0; !guest && i < sizeof host_prefixes / sizeof *host_prefixes; i++)
+  const char *pre = "", *rest = p;
+  for (size_t i = 0; i < sizeof vm_files / sizeof *vm_files; i++)
+    if (has_prefix(p, vm_files[i].path)) {
+      pre = vm_files[i].vm;
+      rest = p + slen(vm_files[i].path);
+      goto guest;
+    }
+  if (has_prefix(p, "/dev")) {
+    for (size_t i = 0; i < sizeof host_dev / sizeof *host_dev; i++)
+      if (has_prefix(p, host_dev[i])) return p;
+    goto guest;
+  }
+  if (has_prefix(p, SELINUXFS)) goto guest;
+  for (size_t i = 0; i < sizeof host_prefixes / sizeof *host_prefixes; i++)
     if (has_prefix(p, host_prefixes[i])) return p;
-  size_t n = slen(p);
-  if (G.root_len + n + 1 > cap) return NULL;
+guest:;
+  size_t a = slen(pre), n = slen(rest);
+  if (G.root_len + a + n + 1 > cap) return NULL;
   mcopy(buf, G.root, G.root_len);
-  mcopy(buf + G.root_len, p, n + 1);
+  mcopy(buf + G.root_len, pre, a);
+  mcopy(buf + G.root_len + a, rest, n + 1);
   return buf;
 }
+
+RT_NOSSP static int is_kmsg(const char *p) { return p && p[0] == '/' && seq(strip_lead(p), "/dev/kmsg"); }
 
 const char *rt_map_path(const char *p, char *buf, size_t cap) { return map_path(p, buf, cap, 1); }
 
@@ -329,6 +379,298 @@ RT_NOSSP static long do_getcwd(char *ubuf, long usz, char *b) {
   return len + 1;
 }
 
+#define SYSCALL6(nr, a) rt_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5])
+
+// /proc/sys: the VM's kernel tunables. init and its rc files set dozens (some
+// fatally: init reads kptr_restrict back after writing it), which an app may
+// not. A tunable the host lets someone write is the VM's own from its first
+// open on: a file in the tree's .mos/sysctl/ (named as sysctl(8) names it,
+// kernel.kptr_restrict), starting with the host's value, which every later
+// open, read or write, gets. Boot empties it. Read-only ones and directories
+// stay the host's. Returns -ENOSYS to leave the open to the host.
+RT_NOSSP static long sysctl_open(const char *path, long flags, long mode, char *b) {
+  if (!path || path[0] != '/') return -ENOSYS;
+  const char *p = strip_lead(path);
+  if (!mequal(p, "/proc/sys/", 10) || !p[10] || (flags & O_DIRECTORY)) return -ENOSYS;
+  const char *rest = p + 10;
+  static const char dir[] = "/.mos/sysctl";
+  size_t n = slen(rest);
+  if (G.root_len + sizeof dir + 1 + n + 1 > BUFSZ) return -ENAMETOOLONG;
+  mcopy(b, G.root, G.root_len);
+  mcopy(b + G.root_len, dir, sizeof dir);  // with the NUL
+  char *name = b + G.root_len + sizeof dir;
+  name[-1] = '/';
+  for (size_t i = 0; i <= n; i++) name[i] = rest[i] == '/' ? '.' : rest[i];
+  long wr = (flags & O_ACCMODE) != O_RDONLY;
+  long oflags = flags | (wr && !(flags & O_APPEND) ? O_TRUNC : 0);
+  long fd = rt_syscall(__NR_openat, AT_FDCWD, (long)b, oflags & ~O_CREAT, 0, 0, 0);
+  if (fd != -ENOENT) return fd;
+  struct stat st;
+  long r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)p, (long)&st, 0, 0, 0);
+  if (r == -ENOENT || r == -ENOTDIR) return r;
+  if (r == 0 && (!S_ISREG(st.st_mode) || !(st.st_mode & 0222))) return -ENOSYS;
+  name[-1] = 0;
+  rt_syscall(__NR_mkdirat, AT_FDCWD, (long)b, 0700, 0, 0, 0);
+  name[-1] = '/';
+  long tfd = rt_syscall(__NR_openat, AT_FDCWD, (long)b, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644, 0, 0);
+  if (tfd >= 0) {
+    long hfd = rt_syscall(__NR_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (hfd >= 0) {
+      char v[512];
+      long k = rt_syscall(__NR_read, hfd, (long)v, sizeof v, 0, 0, 0);
+      if (k > 0) rt_syscall(__NR_write, tfd, (long)v, k, 0, 0, 0);
+      rt_syscall(__NR_close, hfd, 0, 0, 0, 0, 0);
+    }
+    rt_syscall(__NR_close, tfd, 0, 0, 0, 0, 0);
+  }
+  return rt_syscall(__NR_openat, AT_FDCWD, (long)b, oflags & ~O_CREAT, mode, 0, 0);
+}
+
+// open/openat/creat: the emulated files first, then the mapped path. A
+// non-root guest process owns what it creates (owner.c).
+RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode, char *b) {
+  int ctx = binder_ctx(path);
+  if (ctx >= 0) return rt_binder_open(ctx, flags);
+  if (is_lsm_attr(path)) return open_lsm_attr(flags);
+  const char *se = in_selinuxfs(path);
+  if (se) {
+    long r = selinuxfs_open(se, flags);
+    if (r != -ENOENT) return r;
+  }
+  long sc = sysctl_open(path, flags, mode, b);
+  if (sc != -ENOSYS) return sc;
+  if (is_kmsg(path) && (flags & O_ACCMODE) != O_RDONLY) {  // one record per write, as the kernel's
+    flags |= O_APPEND | O_CREAT;
+    mode = 0600;
+  }
+  const char *m = map_path(path, b, BUFSZ, 1);
+  if (path && !m) return -ENAMETOOLONG;
+  int will = (flags & O_CREAT) && rt_own_will_create(dirfd, m);
+  long r = rt_syscall(__NR_openat, dirfd, (long)m, flags, mode, 0, 0);
+  if (r >= 0 && will) rt_own_created(r, 0);
+  return r;
+}
+
+// Calls that create (dirfd, path) (mapped), and calls that remove a name.
+RT_NOSSP static long with_create(long nr, const long a[6], long dirfd, const char *path) {
+  int will = rt_own_will_create(dirfd, path);
+  long r = SYSCALL6(nr, a);
+  if (r == 0 && will) rt_own_created(dirfd, path);
+  return r;
+}
+RT_NOSSP static long with_unlink(long nr, const long a[6], long dirfd, const char *path) {
+  uint64_t key[2];
+  int k = rt_own_unlinking(dirfd, path, key);
+  long r = SYSCALL6(nr, a);
+  if (r == 0 && k) rt_own_unlinked(key);
+  return r;
+}
+
+// The SELinux label of every file: the host's is the app sandbox's (or none).
+// One label for all files for now: init only needs one to compute a
+// service's domain (see docs/M2b.md). Setting or removing labels succeeds and
+// changes nothing.
+#define SELINUX_XATTR "security.selinux"
+static const char file_label[] = "u:object_r:system_file:s0";
+
+RT_NOSSP static int is_se_xattr(long name) { return name && seq((const char *)name, SELINUX_XATTR); }
+
+// The xattr calls (path or fd forms) on security.selinux; -ENOSYS for other
+// names. Path calls get the mapped path.
+RT_NOSSP static long se_xattr(long nr, const long a[6]) {
+  if (!is_se_xattr(a[1])) return -ENOSYS;
+  char st[256];  // struct stat
+  long r;
+  int fd_call = nr == __NR_fgetxattr || nr == __NR_fsetxattr || nr == __NR_fremovexattr;
+  int nofollow = nr == __NR_lgetxattr || nr == __NR_lsetxattr || nr == __NR_lremovexattr;
+  if (fd_call) r = rt_syscall(__NR_fstat, a[0], (long)st, 0, 0, 0, 0);
+  else r = rt_syscall(__NR_newfstatat, AT_FDCWD, a[0], (long)st, nofollow ? AT_SYMLINK_NOFOLLOW : 0, 0, 0);
+  if (r < 0) return r;
+  if (nr == __NR_getxattr || nr == __NR_lgetxattr || nr == __NR_fgetxattr) {
+    long size = a[3];
+    if (size == 0) return sizeof file_label;
+    if (size < (long)sizeof file_label) return -ERANGE;
+    mcopy((void *)a[2], file_label, sizeof file_label);  // with the NUL, as the kernel's
+    return sizeof file_label;
+  }
+  return 0;
+}
+
+// stat and friends: the guest's owners (owner.c).
+RT_NOSSP static long stat_call(long nr, const long a[6], int buf_arg, int statx) {
+  long r = SYSCALL6(nr, a);
+  if (r == 0) {
+    if (statx) rt_own_fix_statx((void *)a[buf_arg]);
+    else rt_own_fix_stat((void *)a[buf_arg]);
+  }
+  return r;
+}
+
+// Unix socket paths. The kernel keeps the path a socket was bound with and
+// hands it back (getsockname, getpeername, accept), and Android checks it:
+// libcutils takes a socket init passes a service only if its name is
+// /dev/socket/<name>. Paths in the guest tree are named through the root fd
+// every process of the VM has at the same number, which keeps them short
+// (sun_path holds 107 bytes; an app's data directory is long) and the same
+// for every process, and maps back: "/proc/self/fd/N" + the guest path.
+static char root_fd_prefix[32];  // "/proc/self/fd/N", or empty
+static size_t root_fd_prefix_len;
+
+// A unix socket address from the kernel, in place: the guest's path. Returns
+// the new length.
+RT_NOSSP static long unix_unmap(struct sockaddr_un *su, long len) {
+  long off = (long)offsetof(struct sockaddr_un, sun_path);
+  if (su->sun_family != AF_UNIX || len <= off || su->sun_path[0] != '/') return len;
+  ((char *)su)[len < (long)sizeof *su ? len : (long)sizeof *su - 1] = 0;
+  char *p = su->sun_path;
+  long n = (long)slen(p);
+  if (root_fd_prefix_len && mequal(p, root_fd_prefix, root_fd_prefix_len) && p[root_fd_prefix_len] == '/') {
+    mmove_down(p, p + root_fd_prefix_len, (size_t)(n - (long)root_fd_prefix_len) + 1);
+    n -= (long)root_fd_prefix_len;
+  } else {
+    n = rt_unmap_path(p, n);
+    p[n] = 0;
+  }
+  return off + n + 1;
+}
+
+// getsockname, getpeername, accept, accept4: the address with the guest's path.
+RT_NOSSP static long sock_name_call(long nr, const long a[6], char *b) {
+  if (!a[1] || !a[2]) return SYSCALL6(nr, a);
+  unsigned ulen, klen = 128;  // a sockaddr_storage
+  mcopy(&ulen, (const void *)a[2], sizeof ulen);
+  for (int i = 0; i < 132; i++) b[i] = 0;
+  long r = rt_syscall(nr, a[0], (long)b, (long)&klen, a[3], 0, 0);
+  if (r < 0) return r;
+  if (klen > 128) klen = 128;
+  klen = (unsigned)unix_unmap((struct sockaddr_un *)b, klen);
+  mcopy((void *)a[1], b, ulen < klen ? ulen : klen);
+  mcopy((void *)a[2], &klen, sizeof klen);
+  return r;
+}
+
+// bind/connect to a unix socket path: the mapped one, through the root fd if
+// it is in the guest tree. Otherwise, if too long for sun_path, through its
+// directory's fd (/proc/self/fd/N/name). The socket file a non-root process
+// binds is its own.
+RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2) {
+  const struct sockaddr_un *su = (const struct sockaddr_un *)a[1];
+  long len = a[2], off = (long)offsetof(struct sockaddr_un, sun_path);
+  if (!su || len <= off || su->sun_family != AF_UNIX || su->sun_path[0] != '/') return SYSCALL6(nr, a);
+  char gp[sizeof su->sun_path + 1];
+  long n = len - off;
+  if (n > (long)sizeof su->sun_path) n = sizeof su->sun_path;
+  mcopy(gp, su->sun_path, (size_t)n);
+  gp[n] = 0;
+  const char *m = map_path(gp, b1, BUFSZ, 1);
+  if (!m) return -ENAMETOOLONG;
+  size_t ml = slen(m);
+  if (m != b1) mcopy(b1, m, ml + 1);
+  struct sockaddr_un *out = (struct sockaddr_un *)b2;
+  out->sun_family = AF_UNIX;
+  long dfd = -1;
+  size_t rl = G.root_len;
+  if (root_fd_prefix_len && rl && ml > rl && mequal(b1, G.root, rl) && b1[rl] == '/' &&
+      root_fd_prefix_len + (ml - rl) < sizeof out->sun_path) {
+    mcopy(out->sun_path, root_fd_prefix, root_fd_prefix_len);
+    mcopy(out->sun_path + root_fd_prefix_len, b1 + rl, ml - rl + 1);
+  } else if (ml < sizeof out->sun_path) {
+    mcopy(out->sun_path, b1, ml + 1);
+  } else {
+    char *slash = b1 + ml;
+    while (slash > b1 && *slash != '/') slash--;
+    const char *name = slash + 1;
+    size_t nl = slen(name);
+    *slash = 0;
+    dfd = rt_syscall(__NR_openat, AT_FDCWD, (long)(slash == b1 ? "/" : b1), O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+    *slash = '/';
+    if (dfd < 0) return dfd;
+    char *o = out->sun_path;
+    mcopy(o, "/proc/self/fd/", 14);
+    o += 14;
+    char digits[12];
+    int k = 0;
+    for (long v = dfd; v || !k; v /= 10) digits[k++] = (char)('0' + v % 10);
+    while (k) *o++ = digits[--k];
+    *o++ = '/';
+    if ((size_t)(o - out->sun_path) + nl >= sizeof out->sun_path) {
+      rt_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+      return -ENAMETOOLONG;
+    }
+    mcopy(o, name, nl + 1);
+  }
+  long r = rt_syscall(nr, a[0], (long)out, off + (long)slen(out->sun_path) + 1, 0, 0, 0);
+  if (dfd >= 0) rt_syscall(__NR_close, dfd, 0, 0, 0, 0, 0);
+  if (r == 0 && nr == __NR_bind) rt_own_created(AT_FDCWD, b1);
+  return r;
+}
+
+// getsockopt(SOL_SOCKET, SO_PEERCRED or SO_PEERSEC), the only ones trapped:
+// the peer's guest credentials (owner.c) and SELinux context.
+RT_NOSSP static long peer_opt(const long a[6]) {
+  unsigned *lenp = (unsigned *)a[4];
+  if (a[2] == SO_PEERSEC) {
+    int dom;
+    unsigned dl = sizeof dom;
+    long r = rt_syscall(__NR_getsockopt, a[0], SOL_SOCKET, SO_DOMAIN, (long)&dom, (long)&dl, 0);
+    if (r < 0) return r;
+    if (dom != AF_UNIX) return SYSCALL6(__NR_getsockopt, a);
+    if (!lenp || !a[3]) return -EFAULT;
+    if (*lenp < sizeof guest_secontext) {
+      *lenp = sizeof guest_secontext;
+      return -ERANGE;
+    }
+    mcopy((void *)a[3], guest_secontext, sizeof guest_secontext);
+    *lenp = sizeof guest_secontext;
+    return 0;
+  }
+  long r = SYSCALL6(__NR_getsockopt, a);
+  if (r == 0 && lenp && *lenp >= sizeof(struct ucred)) {
+    struct ucred *c = (struct ucred *)a[3];
+    if (c->pid > 0) {
+      unsigned u, g;
+      rt_vm_peer_cred(c->pid, &u, &g);
+      c->uid = u;
+      c->gid = g;
+    }
+  }
+  return r;
+}
+
+// Limits and priorities the guest's root may set but the app may not: they
+// succeed (and change nothing) for a process with the capability. The
+// runtime's fds sit below the open-file limit, which therefore can't drop
+// under them.
+#define CAP_SYS_ADMIN_ 21
+#define CAP_SYS_NICE_ 23
+#define CAP_SYS_RESOURCE_ 24
+RT_NOSSP static long rlimit_call(long nr, long a[6], char *b) {
+  int res_arg = nr == __NR_prlimit64 ? 1 : 0, lim_arg = res_arg + 1;
+  if (nr == __NR_prlimit64 && a[0] && a[0] != rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0)) return SYSCALL6(nr, a);
+  if (!a[lim_arg]) return SYSCALL6(nr, a);
+  if (a[res_arg] == RLIMIT_NOFILE && rt_binder_ctl >= 0) {
+    unsigned long lim[2], floor = (unsigned long)(rt_fd_base + RT_FD_SPAN);
+    mcopy(lim, (const void *)a[lim_arg], sizeof lim);
+    if (lim[0] < floor) lim[0] = floor;
+    if (lim[1] < floor) lim[1] = floor;
+    mcopy(b, lim, sizeof lim);
+    a[lim_arg] = (long)b;
+  }
+  long r = SYSCALL6(nr, a);
+  return r == -EPERM && rt_cred_capable(CAP_SYS_RESOURCE_) ? 0 : r;
+}
+
+#define NS_FLAGS (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | \
+                  CLONE_NEWPID | CLONE_NEWNET | 0x80 /* CLONE_NEWTIME */)
+
+// mount and umount: the guest's tree is one directory, which init's mounts
+// (tmpfs on /apex and /linkerconfig, cgroups, bind mounts) would only hide.
+// They succeed and change nothing, if the target exists.
+RT_NOSSP static long mount_call(const char *target) {
+  char st[256];
+  return target ? rt_syscall(__NR_newfstatat, AT_FDCWD, (long)target, (long)st, 0, 0, 0) : -EFAULT;
+}
+
 RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   char b1[BUFSZ], b2[BUFSZ];
   const char *m;
@@ -350,7 +692,8 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_getresuid: case __NR_getresgid: case __NR_getgroups:
     case __NR_setuid: case __NR_setgid: case __NR_setreuid: case __NR_setregid:
     case __NR_setresuid: case __NR_setresgid: case __NR_setgroups:
-    case __NR_setfsuid: case __NR_setfsgid:
+    case __NR_setfsuid: case __NR_setfsgid: case __NR_capget: case __NR_capset:
+    case __NR_prctl:  // the capability options only (see the filter)
       return rt_cred_call(nr, a);
     // fds in the runtime's range (the filter traps these calls only for them)
     case __NR_ioctl:
@@ -374,24 +717,12 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       return rt_binder_dup(nr, a);
 
     case __NR_openat:
-      if (binder_ctx((const char *)a[1]) >= 0) return rt_binder_open(binder_ctx((const char *)a[1]), a[2]);
-      if (is_lsm_attr((const char *)a[1])) return open_lsm_attr(a[2]);
-      if (in_selinuxfs((const char *)a[1])) {
-        long r = selinuxfs_open(in_selinuxfs((const char *)a[1]), a[2]);
-        if (r != -ENOENT) return r;
-      }
-      MAP(1, b1);
-      break;
+      return do_open(a[0], (const char *)a[1], a[2], a[3], b1);
 #ifdef __x86_64__
     case __NR_open:
-      if (binder_ctx((const char *)a[0]) >= 0) return rt_binder_open(binder_ctx((const char *)a[0]), a[1]);
-      if (is_lsm_attr((const char *)a[0])) return open_lsm_attr(a[1]);
-      if (in_selinuxfs((const char *)a[0])) {
-        long r = selinuxfs_open(in_selinuxfs((const char *)a[0]), a[1]);
-        if (r != -ENOENT) return r;
-      }
-      MAP(0, b1);
-      break;
+      return do_open(AT_FDCWD, (const char *)a[0], a[1], a[2], b1);
+    case __NR_creat:
+      return do_open(AT_FDCWD, (const char *)a[0], O_CREAT | O_WRONLY | O_TRUNC, a[1], b1);
 #endif
 
     case __NR_readlinkat:
@@ -416,33 +747,43 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
         }
       }
       break;
-    case __NR_rt_sigprocmask:
-      // A trap while SIGSYS is blocked makes the kernel kill the process, so
-      // the guest may not block it. (Its other signals are untouched.)
-      if (a[1] && (a[0] == SIG_BLOCK || a[0] == SIG_SETMASK) && a[3] == 8) {
-        unsigned long long mask;
-        mcopy(&mask, (const void *)a[1], 8);
-        if (mask & SIGSYS_BIT) {
-          mask &= ~SIGSYS_BIT;
-          mcopy(b1, &mask, 8);
-          a[1] = (long)b1;
-        }
+    case __NR_rt_sigprocmask: {
+      // The thread's mask is the one in the signal frame: returning from this
+      // handler restores it, so a change made here with the real call would
+      // be undone. The guest may not block SIGSYS (a trap while it is blocked
+      // makes the kernel kill the process), nor, as with the kernel, SIGKILL
+      // and SIGSTOP.
+      if (a[3] != 8) return -EINVAL;
+      unsigned long long *cur = (unsigned long long *)&((ucontext_t *)uc)->uc_sigmask, set = 0;
+      if (a[1]) {
+        mcopy(&set, (const void *)a[1], 8);
+        if (a[0] != SIG_BLOCK && a[0] != SIG_UNBLOCK && a[0] != SIG_SETMASK) return -EINVAL;
       }
-      break;
+      unsigned long long old = *cur;
+      if (a[2]) mcopy((void *)a[2], &old, 8);
+      if (a[1]) {
+        unsigned long long n = a[0] == SIG_BLOCK ? old | set : a[0] == SIG_UNBLOCK ? old & ~set : set;
+        *cur = n & ~(SIGSYS_BIT | (1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+      }
+      return 0;
+    }
 
     case __NR_execve:  // never returns on success (exec.c)
       return rt_exec(AT_FDCWD, (const char *)a[0], (char *const *)a[1], (char *const *)a[2], 0, uc);
     case __NR_execveat:
       return rt_exec(a[0], (const char *)a[1], (char *const *)a[2], (char *const *)a[3], a[4], uc);
 
-    // vfork: the child shares the parent's memory until it execs, but our
-    // exec replaces the memory image in place, which would destroy the
-    // parent's. Make it a fork (the child gets a copy; the parent just doesn't
-    // wait). Only for clones without a new stack: a child started on a new
-    // stack would resume inside this handler on that stack.
+    // clone, trapped with CLONE_VFORK or a new namespace. vfork: the child
+    // shares the parent's memory until it execs, but our exec replaces the
+    // memory image in place, which would destroy the parent's. Make it a fork
+    // (the child gets a copy; the parent just doesn't wait). Only for clones
+    // without a new stack: a child started on a new stack would resume inside
+    // this handler on that stack. Namespaces: the VM is one already (init
+    // starts some services in new ones); the child shares ours.
     case __NR_clone:
       if (a[1]) return -ENOSYS;
-      a[0] &= ~(long)(CLONE_VM | CLONE_VFORK);
+      if (a[0] & CLONE_VFORK) a[0] &= ~(long)(CLONE_VM | CLONE_VFORK);
+      a[0] &= ~(long)NS_FLAGS;
       break;
 #ifdef __x86_64__
     // As clone(SIGCHLD), the way bionic's fork() does it: Android's x86_64
@@ -454,14 +795,92 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       a[1] = a[2] = a[3] = a[4] = a[5] = 0;
       break;
 #endif
+    case __NR_unshare:
+      a[0] &= ~(long)NS_FLAGS;
+      if (!a[0]) return 0;
+      break;
+    case __NR_setns:
+      return 0;
+    case __NR_mount:
+      MAP(1, b1);
+      return mount_call((const char *)a[1]);
+    case __NR_umount2:
+      MAP(0, b1);
+      return mount_call((const char *)a[0]);
 
-    case __NR_newfstatat: case __NR_faccessat:
-    case __NR_mkdirat: case __NR_unlinkat: case __NR_mknodat: case __NR_fchmodat:
-    case __NR_fchownat: case __NR_utimensat: case __NR_inotify_add_watch:
-    case __NR_name_to_handle_at:
+    // the guest's owners (owner.c)
+    case __NR_newfstatat:
+      MAP(1, b1);
+      return stat_call(nr, a, 2, 0);
+    case __NR_fstat:
+      return stat_call(nr, a, 1, 0);
 #ifdef __NR_statx
     case __NR_statx:
+      MAP(1, b1);
+      return stat_call(nr, a, 4, 1);
 #endif
+    case __NR_fchownat:
+      if (!a[1]) return -EFAULT;
+      MAP(1, b1);
+      return rt_own_chown(a[0], (const char *)a[1], a[2], a[3], a[4]);
+    case __NR_fchown:
+      return rt_own_chown(a[0], 0, a[1], a[2], 0);
+    case __NR_mkdirat: case __NR_mknodat:
+      MAP(1, b1);
+      return with_create(nr, a, a[0], (const char *)a[1]);
+    case __NR_symlinkat:  // (target, newdirfd, linkpath)
+      MAP_TARGET(0, b1);
+      MAP(2, b2);
+      return with_create(nr, a, a[1], (const char *)a[2]);
+    case __NR_unlinkat:
+      MAP(1, b1);
+      return with_unlink(nr, a, a[0], (const char *)a[1]);
+    case __NR_renameat2:
+#ifdef __NR_renameat
+    case __NR_renameat:
+#endif
+      MAP(1, b1);
+      MAP(3, b2);
+      if (nr == __NR_renameat2 && (a[4] & RENAME_EXCHANGE)) break;
+      return with_unlink(nr, a, a[2], (const char *)a[3]);
+    case __NR_linkat:
+      MAP(1, b1);
+      MAP(3, b2);
+      break;
+
+    case __NR_getxattr: case __NR_lgetxattr: case __NR_setxattr: case __NR_lsetxattr:
+    case __NR_removexattr: case __NR_lremovexattr: {
+      MAP(0, b1);
+      long r = se_xattr(nr, a);
+      if (r != -ENOSYS) return r;
+      break;
+    }
+    case __NR_fgetxattr: case __NR_fsetxattr: case __NR_fremovexattr: {
+      long r = se_xattr(nr, a);
+      if (r != -ENOSYS) return r;
+      break;
+    }
+
+    case __NR_bind: case __NR_connect:
+      return unix_addr_call(nr, a, b1, b2);
+    case __NR_getsockname: case __NR_getpeername: case __NR_accept: case __NR_accept4:
+      return sock_name_call(nr, a, b1);
+    case __NR_getsockopt:
+      return peer_opt(a);
+
+    case __NR_setrlimit: case __NR_prlimit64:
+      return rlimit_call(nr, a, b1);
+    case __NR_setpriority: {
+      long r = SYSCALL6(nr, a);
+      return (r == -EACCES || r == -EPERM) && rt_cred_capable(CAP_SYS_NICE_) ? 0 : r;
+    }
+    case __NR_ioprio_set: {
+      long r = SYSCALL6(nr, a);
+      return r == -EPERM && (rt_cred_capable(CAP_SYS_ADMIN_) || rt_cred_capable(CAP_SYS_NICE_)) ? 0 : r;
+    }
+
+    case __NR_faccessat: case __NR_fchmodat: case __NR_utimensat:
+    case __NR_inotify_add_watch: case __NR_name_to_handle_at:
 #ifdef __NR_faccessat2
     case __NR_faccessat2:
 #endif
@@ -477,18 +896,6 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       MAP(1, b1);
       break;
 
-    case __NR_renameat2: case __NR_linkat:
-#ifdef __NR_renameat
-    case __NR_renameat:
-#endif
-      MAP(1, b1);
-      MAP(3, b2);
-      break;
-    case __NR_symlinkat:  // (target, newdirfd, linkpath)
-      MAP_TARGET(0, b1);
-      MAP(2, b2);
-      break;
-
     case __NR_statfs:
       if (in_selinuxfs((const char *)a[0])) {
         MAP(0, b1);
@@ -502,29 +909,41 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       MAP(0, b1);
       break;
     case __NR_truncate: case __NR_chdir: case __NR_chroot:
-    case __NR_acct: case __NR_getxattr: case __NR_lgetxattr: case __NR_setxattr:
-    case __NR_lsetxattr: case __NR_listxattr: case __NR_llistxattr:
-    case __NR_removexattr: case __NR_lremovexattr:
+    case __NR_acct: case __NR_listxattr: case __NR_llistxattr:
 #ifdef __x86_64__
-    case __NR_creat: case __NR_stat: case __NR_lstat:
-    case __NR_access: case __NR_mkdir: case __NR_rmdir: case __NR_unlink:
-    case __NR_chmod: case __NR_chown: case __NR_lchown: case __NR_utime:
-    case __NR_utimes: case __NR_mknod: case __NR_uselib:
+    case __NR_access: case __NR_chmod: case __NR_utime:
+    case __NR_utimes: case __NR_uselib:
 #endif
       MAP(0, b1);
       break;
 
 #ifdef __x86_64__
+    case __NR_stat: case __NR_lstat:
+      MAP(0, b1);
+      return stat_call(nr, a, 1, 0);
+    case __NR_chown: case __NR_lchown:
+      MAP(0, b1);
+      return rt_own_chown(AT_FDCWD, (const char *)a[0], a[1], a[2], nr == __NR_lchown ? AT_SYMLINK_NOFOLLOW : 0);
+    case __NR_mkdir: case __NR_mknod:
+      MAP(0, b1);
+      return with_create(nr, a, AT_FDCWD, (const char *)a[0]);
+    case __NR_unlink: case __NR_rmdir:
+      MAP(0, b1);
+      return with_unlink(nr, a, AT_FDCWD, (const char *)a[0]);
     case __NR_readlink:
       return do_readlink(AT_FDCWD, (const char *)a[0], (char *)a[1], a[2], b1, b2);
-    case __NR_rename: case __NR_link:
+    case __NR_rename:
+      MAP(0, b1);
+      MAP(1, b2);
+      return with_unlink(nr, a, AT_FDCWD, (const char *)a[1]);
+    case __NR_link:
       MAP(0, b1);
       MAP(1, b2);
       break;
     case __NR_symlink:  // (target, linkpath)
       MAP_TARGET(0, b1);
       MAP(1, b2);
-      break;
+      return with_create(nr, a, AT_FDCWD, (const char *)a[1]);
 #endif
   }
   return rt_syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -575,7 +994,7 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
 // ---- the filter ------------------------------------------------------------------
 // A small BPF assembler: jumps go to a relative offset or to one of two
 // labels, resolved at the end.
-#define BPF_MAX 192
+#define BPF_MAX 256
 #define TO_ALLOW 0x1000  // let the call through
 #define TO_CHECK 0x2000  // trap it, unless it comes from our stub
 struct bpf {
@@ -626,6 +1045,10 @@ static void fd_rule(struct bpf *b, int nr, int arg, uint32_t lo, uint32_t hi) {
 
 int rt_intercept_install(const struct rt_guest *g) {
   memcpy(&G, g, sizeof G);
+  if (rt_root_fd >= 0) {
+    snprintf(root_fd_prefix, sizeof root_fd_prefix, "/proc/self/fd/%d", rt_root_fd);
+    root_fd_prefix_len = strlen(root_fd_prefix);
+  }
 
   uintptr_t s = (uintptr_t)rt_stub_start, e = (uintptr_t)rt_stub_end;
   static struct bpf bb;
@@ -640,10 +1063,25 @@ int rt_intercept_install(const struct rt_guest *g) {
   JGE(0x40000000, 0, 1);
   RET(SECCOMP_RET_KILL_PROCESS);
 #endif
-  // clone(): trap only with CLONE_VFORK (flags are argument 0 on both arches).
+  // clone(): trap only with CLONE_VFORK or namespace flags (argument 0 on
+  // both arches).
   JEQ(__NR_clone, 0, 2);
   LD(ARG_LO(0));
-  JSET(CLONE_VFORK, TO_CHECK, TO_ALLOW);
+  JSET(CLONE_VFORK | NS_FLAGS, TO_CHECK, TO_ALLOW);
+  // prctl(): the capability options (cred.c).
+  static const uint32_t cap_prctls[] = {PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, PR_CAPBSET_READ, PR_CAPBSET_DROP,
+                                        PR_GET_SECUREBITS, PR_SET_SECUREBITS, PR_CAP_AMBIENT};
+  int ncap = (int)(sizeof cap_prctls / sizeof *cap_prctls);
+  JEQ(__NR_prctl, 0, ncap + 1);
+  LD(ARG_LO(0));
+  for (int k = 0; k < ncap; k++) JEQ(cap_prctls[k], TO_CHECK, k == ncap - 1 ? TO_ALLOW : 0);
+  // getsockopt(SOL_SOCKET, SO_PEERCRED or SO_PEERSEC).
+  JEQ(__NR_getsockopt, 0, 5);
+  LD(ARG_LO(1));
+  JEQ(SOL_SOCKET, 0, TO_ALLOW);
+  LD(ARG_LO(2));
+  JEQ(SO_PEERCRED, TO_CHECK, 0);
+  JEQ(SO_PEERSEC, TO_CHECK, TO_ALLOW);
   if (rt_binder_ctl >= 0) {
     uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
     fd_rule(b, __NR_ioctl, 0, lo, hi);

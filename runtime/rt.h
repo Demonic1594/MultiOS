@@ -54,10 +54,38 @@ long rt_unmap_path(char *s, long len);
 void rt_reset_guest_sigsys(void);
 
 // ---- credentials (cred.c) ---------------------------------------------------------
-// The guest's uids and gids: get*id, set*id, getgroups/setgroups (rt_cred_call
-// takes the call's number and arguments) and the euid binder reports.
+// The guest's uids, gids and capabilities: get*id, set*id, getgroups and
+// setgroups, capget and capset, the capability prctls (rt_cred_call takes the
+// call's number and arguments), and what other parts check.
 long rt_cred_call(long nr, const long a[6]);
 int rt_cred_euid(void);
+int rt_cred_fsuid(void);
+int rt_cred_fsgid(void);
+int rt_cred_in_group(unsigned gid);
+int rt_cred_capable(int cap);  // in the effective set
+void rt_cred_exec(void);       // exec: the capabilities a new program gets
+
+// ---- VM state and file ownership (owner.c) ------------------------------------------
+// State every process of a VM shares, mapped from the guest tree before the
+// guest starts (host code; returns 0 or -errno): the guest's file owners and
+// each process's credentials. rt_host_uid is the app's (real) uid.
+int rt_vm_setup(const char *root);
+int rt_vm_boot(const char *root);  // a boot: fresh /dev, kernel log, process table
+extern unsigned rt_host_uid;
+// The owner a stat result shows (struct stat / struct statx, in place).
+void rt_own_fix_stat(void *st);
+void rt_own_fix_statx(void *stx);
+// chown of (dirfd, host path) or of dirfd itself (path NULL), AT_* flags.
+long rt_own_chown(long dirfd, const char *path, long uid, long gid, long flags);
+// Creating files: whether to record the creator, and recording it.
+int rt_own_will_create(long dirfd, const char *path);
+void rt_own_created(long dirfd, const char *path);
+// Removing a name: the entry to drop if it was the file's last.
+int rt_own_unlinking(long dirfd, const char *path, uint64_t key[2]);
+void rt_own_unlinked(const uint64_t key[2]);
+// The guest euid/egid of each process, for SO_PEERCRED and the like.
+void rt_vm_publish_cred(long pid, unsigned uid, unsigned gid);
+void rt_vm_peer_cred(long pid, unsigned *uid, unsigned *gid);
 
 // ---- binder (binder.c: guest side; binderd.c: the broker) ---------------------
 // Runtime-private fds (binder connections, buffers, the control socket) live
@@ -66,10 +94,15 @@ int rt_cred_euid(void);
 #define RT_FD_SPAN 256
 extern int rt_fd_base;
 extern int rt_binder_ctl;   // control socket to the broker; -1: no binder
+// The guest root as a directory fd (O_PATH), at the same number in every
+// process of the VM (just below the control socket): unix socket paths are
+// named through it (/proc/self/fd/N/dev/socket/...). -1: none.
+extern int rt_root_fd;
 
-// Start the broker (host code; before the guest starts). Returns the control
-// socket or -errno.
-int rt_binderd_start(void);
+// Start the broker (host code; before the guest starts), listening for
+// processes that join the VM in listen_dir/binder unless it is NULL. Returns
+// the control socket or -errno.
+int rt_binderd_start(const char *listen_dir);
 long rt_binder_open(int ctx, long flags);  // ctx: MB_CTX_*
 long rt_binder_ioctl(long fd, unsigned long cmd, long arg);
 long rt_binder_mmap(const long a[6]);

@@ -31,6 +31,7 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1548,15 +1549,26 @@ static int recv_msg(int sock, struct mb_req *rq, int *fds, int *nfds) {
   return (int)r;
 }
 
-static void serve(int ctl) {
+// Control sockets: the one every process of the VM inherits (its closing
+// means the VM is gone), and those of processes that joined the running VM
+// through the listening socket (mos-run -a).
+#define MAX_JOINED 64
+static int joined[MAX_JOINED];
+
+static void serve(int ctl, int lsock) {
   list_init(&procs);
   list_init(&dead_nodes);
   list_init(&wake_threads);
   list_init(&wake_procs);
   epfd = epoll_create1(EPOLL_CLOEXEC);
-  int ctl_tag = 0;
+  int ctl_tag = 0, listen_tag = 0;
   struct epoll_event ev = {.events = EPOLLIN, .data.ptr = &ctl_tag};
   epoll_ctl(epfd, EPOLL_CTL_ADD, ctl, &ev);
+  for (int k = 0; k < MAX_JOINED; k++) joined[k] = -1;
+  if (lsock >= 0) {
+    ev.data.ptr = &listen_tag;
+    epoll_ctl(epfd, EPOLL_CTL_ADD, lsock, &ev);
+  }
   for (;;) {
     struct epoll_event evs[32];
     int n = epoll_wait(epfd, evs, 32, -1);
@@ -1574,6 +1586,32 @@ static void serve(int ctl) {
           return;
         }
         if (r > 0) handle_ctl(&rq, fds, nfds);
+        continue;
+      }
+      if (evs[i].data.ptr == &listen_tag) {
+        int c = accept4(lsock, NULL, NULL, SOCK_CLOEXEC);
+        int k = 0;
+        while (c >= 0 && k < MAX_JOINED && joined[k] >= 0) k++;
+        if (c >= 0 && k < MAX_JOINED) {
+          joined[k] = c;
+          struct epoll_event jev = {.events = EPOLLIN, .data.ptr = &joined[k]};
+          epoll_ctl(epfd, EPOLL_CTL_ADD, c, &jev);
+          LOG("a process joined the VM");
+        } else if (c >= 0) {
+          close(c);
+        }
+        continue;
+      }
+      if ((int *)evs[i].data.ptr >= joined && (int *)evs[i].data.ptr < joined + MAX_JOINED) {
+        int *j = evs[i].data.ptr;
+        int r = recv_msg(*j, &rq, fds, &nfds);
+        if (r == 0) {
+          epoll_ctl(epfd, EPOLL_CTL_DEL, *j, NULL);
+          close(*j);
+          *j = -1;
+        } else if (r > 0) {
+          handle_ctl(&rq, fds, nfds);
+        }
         continue;
       }
       struct thread *th = evs[i].data.ptr;
@@ -1594,9 +1632,31 @@ static void serve(int ctl) {
   }
 }
 
+// The listening socket processes join the VM through: DIR/binder, named via
+// /proc/self/fd so the path's length doesn't matter. A leftover from an
+// earlier boot is replaced.
+static int listen_at(const char *dir) {
+  int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int dfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (s < 0 || dfd < 0) goto fail;
+  unlinkat(dfd, "binder", 0);
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/binder", dfd);
+  if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) goto fail;
+  close(dfd);
+  return s;
+fail:
+  LOG("cannot listen in %s: %s", dir, strerror(errno));
+  if (s >= 0) close(s);
+  if (dfd >= 0) close(dfd);
+  return -1;
+}
+
 // Start the broker, detached (a grandchild, so guest processes never see it
-// as their child). Returns the guest's end of the control socket, or -errno.
-int rt_binderd_start(void) {
+// as their child), listening in listen_dir for processes that join the VM
+// unless it is NULL. Returns the guest's end of the control socket, or
+// -errno.
+int rt_binderd_start(const char *listen_dir) {
   int sv[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) return -errno;
   pid_t pid = fork();
@@ -1616,7 +1676,7 @@ int rt_binderd_start(void) {
     for (int fd = 3; fd < 4096; fd++)
       if (fd != ctl && fd != keep_log) close(fd);
     if (keep_log >= 0) logf_ = fdopen(keep_log, "a");
-    serve(ctl);
+    serve(ctl, listen_dir ? listen_at(listen_dir) : -1);
     _exit(0);
   }
   close(sv[0]);
