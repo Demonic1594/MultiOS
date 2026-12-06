@@ -102,6 +102,7 @@ fi
 out="$G/data/local/tmp/m2b-boot.out"
 t0=$(now_ms)
 if [ -n "${MOS_RENDER:-}" ]; then
+  rm -f "$G/.mos/render.log"  # the renderer writes a new one
   "$RUN" -b -g "$MOS_RENDER" -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
 else
   "$RUN" -b -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
@@ -164,9 +165,13 @@ while [ $i -lt 20 ] && ! grep -q "QemuMiscPipe: heartbeat" "$G/.mos/pipe.log" 2>
 check "...and sent the host its heartbeat (QemuMiscPipe)" "$(cat "$G/.mos/pipe.log" 2>&1)" -F "QemuMiscPipe: heartbeat"
 egl=$(vm /data/local/tmp/mos-bindertest egl)
 if [ -n "${MOS_RENDER:-}" ]; then
+  rlog="mos-bindertest egl: $egl
+the renderer's log (.mos/render.log), its end:
+$(grep -v '^I[0-9]' "$G/.mos/render.log" 2>&1 | tail -15)
+mos-run about it: $(grep -i 'renderer' "$G/data/local/tmp/m2b-boot.out" 2>/dev/null)"
   check "the guest's own EGL (the emulator's) comes up on the VM's renderer (gfxstream)" \
-    "mos-bindertest egl: $egl" -E 'eglInitialize 1 .*EGL 1\.4, [1-9][0-9]* configs'
-  check "the guest draws on it: a GLES 2 pbuffer, cleared and read back" "mos-bindertest egl: $egl" -F "(as cleared)"
+    "$rlog" -E 'eglInitialize 1 .*EGL 1\.4, [1-9][0-9]* configs'
+  check "the guest draws on it: a GLES 2 pbuffer, cleared and read back" "$rlog" -F "(as cleared)"
   echo "  [INFO] $(grep -m1 'renderer ready' "$G/.mos/render.log" 2>/dev/null | sed 's/^.*mos-render: //')"
   echo "  [INFO] the guest's GL: $(printf '%s\n' "$egl" | sed -n 's/^GL_RENDERER \(.*\); cleared.*/\1/p')"
 else

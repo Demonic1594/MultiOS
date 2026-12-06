@@ -43,6 +43,10 @@ adb shell run-as "$pkg" cat files/test-out.txt 2>/dev/null | tr -d '\r' | tee bu
 if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ]; then
   echo "app test failed (exit status '${status:-none}'); logcat:"
   adb logcat -d -s MultiOS:V AndroidRuntime:E | tail -80
+  echo "the renderer's log:"
+  adb shell run-as "$pkg" cat files/work/guest/.mos/render.log 2>&1 | tail -60 || true
+  echo "logcat, the renderer and crashes:"
+  adb logcat -d | grep -iE 'mos-render|libmosrender|gfxstream|DEBUG|crash_dump|F libc|seccomp|EGL' | tail -80 || true
   adb logcat -d | grep 'avc:.*untrusted_app' | tail -40 || true
   exit 1
 fi
