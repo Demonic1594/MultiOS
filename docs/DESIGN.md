@@ -71,7 +71,7 @@ it won't run.
 |---|---|---|
 | M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
 | M1 | Userland loader | Done: guest programs, fork and in-process `execve`, in CI and on SCG32 inside an app targeting SDK 37 (`untrusted_app`) ([notes](M1.md), [results](results/M1.md)) |
-| M2 | Binder emulation (+ init, guest property area) | M2a done: guest `servicemanager` + two processes exchange binder calls, fds, nested calls and death notifications, in CI ([notes](M2.md), [results](results/M2.md)). M2b next: guest init + property area |
+| M2 | Binder emulation (+ init, guest property area) | M2a done: guest `servicemanager` + two processes exchange binder calls, fds, nested calls and death notifications, in CI and on SCG32 inside an app targeting SDK 37 ([notes](M2.md), [results](results/M2.md)). M2b next: guest init + property area |
 | M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
 | M4 | Boot | `system_server` + launcher: home screen |
 | M5 | P0 features | identity profiles, multiple VMs, reset-as-new-device |

@@ -34,9 +34,10 @@ Full design: `docs/DESIGN.md`.
   shells, pipelines, xargs, #! scripts work. Notes + gaps: `docs/M1.md`.
   - Code: `runtime/` (C; post-jump parts freestanding), `tools/mkguest.py`
     (guest tree from Google's Android 12 emulator images), `tests/m1.sh`.
-- **M2a (binder): DONE in CI**: x86_64 and arm64 Linux, and the Android 12
-  emulator from `adb shell` and inside the test app (`untrusted_app`); not
-  run on the phone yet (`docs/results/M2.md`). The guest's own `servicemanager` is the
+- **M2a (binder): DONE.** All 26 checks pass on the phone (SCG32, SDK 37)
+  inside the test app (`untrusted_app`), and in CI: x86_64 and arm64 Linux,
+  and the Android 12 emulator from `adb shell` and inside the test app
+  (`docs/results/M2.md`). The guest's own `servicemanager` is the
   context manager; two guest processes exchange calls, fds, nested calls,
   one-way calls and death notifications through the guest's unmodified
   libbinder (`tests/m2.sh` + `tests/bindertest.c`, 26 checks). Design, prior

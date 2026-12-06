@@ -9,8 +9,8 @@ Design: [docs/DESIGN.md](docs/DESIGN.md). Status: **M0 done** ([phone results](d
 run from a guest tree through our own loader, in CI and on the phone, including
 inside an ordinary app targeting SDK 37. **M2a done** ([notes](docs/M2.md),
 [results](docs/results/M2.md)): binder between guest processes, through an
-emulated `/dev/binder` with the guest's own `servicemanager`, in CI, including
-inside the test app on the Android 12 emulator. Next: M2b (guest init and the
+emulated `/dev/binder` with the guest's own `servicemanager`, in CI and on the
+phone inside an ordinary app targeting SDK 37. Next: M2b (guest init and the
 property area).
 
 ## Run the tests on your phone (no PC needed)
