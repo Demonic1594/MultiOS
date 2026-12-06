@@ -9,7 +9,8 @@
 # through it, and the guest's EGL reaches the host's renderer service; and
 # the goldfish address space device, as the gralloc uses it; and the VM's
 # touchscreen (docs/M4.md), as the guest's getevent sees it, and a tap sent
-# to it with mos-run -I.
+# to it with mos-run -I; and (information only) what netd needs from the
+# kernel, as a guest process gets it now.
 # Before that, the kernel behaviour init and zygote rely on,
 # as the runtime emulates it for the guest: capabilities, file owners, the
 # signal mask, unix socket names and peer credentials, mounts, kernel
@@ -231,6 +232,15 @@ got=$(cat "$ge" 2>&1; echo "mos-run -I: $tap")
 check "a tap reaches the guest (mos-run -I, getevent): down at 360,640" "$got" -E 'ABS_MT_POSITION_X +00000168'
 check "...the touch goes down and up (BTN_TOUCH)" "$(printf '%s\n' "$got" | grep BTN_TOUCH | tr -s ' ' | tr '\n' ' ')" \
   -E 'BTN_TOUCH DOWN .*BTN_TOUCH UP'
+
+if [ -z "${MOS_RENDER:-}" ]; then
+  echo "== What netd needs from the kernel (M4 step 2: measured, not emulated yet) =="
+  # Android 12's netd exits without bpf maps, its netlink sockets and NFLOG;
+  # the framework waits for it. What a guest process gets here, from the host
+  # kernel (and, on a phone, the app's SELinux domain), shapes what the
+  # runtime emulates (docs/M4.md). Information only, no PASS or FAIL.
+  vm /data/local/tmp/mos-bindertest net | grep '^  \[INFO\]'
+fi
 
 if [ -n "${MOS_RENDER:-}" ]; then
   echo "== The VM's display (M3) =="

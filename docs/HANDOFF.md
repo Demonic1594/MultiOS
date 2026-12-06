@@ -138,7 +138,14 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
-- **M4 step 1 (input): BUILT, CI and the phone to confirm** (`docs/M4.md`,
+- **M4 step 2 (netd): STARTED** (`docs/M4.md`, "Step 2"): chosen to emulate
+  netd's kernel interfaces (bpf maps, netlink, NFLOG, iptables, socket
+  marks, /proc/sys/net) so Google's netd runs unchanged, Starnix-style, not
+  a netd stand-in. 2a: `mos-bindertest net` (run by M2b, information only)
+  measures what a guest process gets; the phone's answers decide which
+  netlink families need an endpoint of the VM's.
+- **M4 step 1 (input): DONE** (CI's emulator, run 47668704695; the phone: 40
+  touches read by the guest during the hold) (`docs/M4.md`,
   `docs/results/M4.md`): the runtime makes `/dev/input` at boot (EventHub
   aborts without it); the VM's input server (`runtime/inputsrv.c`, started
   by `mos-run -b`) binds a touchscreen, `virtio_input_multi_touch_1`, as a
@@ -211,9 +218,10 @@ Full design: `docs/DESIGN.md`.
 
 ## Next
 1. M4 (`docs/M4.md`): system_server and the launcher, to a home screen in
-   the app's window. Step 1 (input) is built: confirm CI and the phone.
-   Then step 2, netd (system_server waits for it: prior art first, plan in
-   docs/M4.md), the rest of the boot, and the full framework in the test
+   the app's window. Step 1 (input) is done. Step 2, netd: the phone's
+   answers to `mos-bindertest net` (2a), then bpf maps and the real
+   bpfloader (2b), netlink and NFLOG (2c), iptables, marks and
+   /proc/sys/net (2d) (docs/M4.md). Then the rest of the boot, and the full framework in the test
    app (options A to C in docs/M4.md). A zero-copy display path (B or C in
    `docs/M3.md`, "Step 4: Choices") when frame cost matters.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts

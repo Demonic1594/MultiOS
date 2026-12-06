@@ -19,6 +19,11 @@
 //   mos-bindertest asdev         the goldfish address space device, as Android 12's
 //                                gralloc uses it (block, host pings, a mapping
 //                                another process shares, freeing); same output
+//   mos-bindertest net           what netd needs from the kernel (docs/M4.md, step
+//                                2), as this process gets it: bpf maps, the netlink
+//                                families netd opens, netfilter's socket, socket
+//                                options, /sys/class/net, /proc/sys/net. Measured,
+//                                not checked: [INFO] lines only
 //
 // The client checks: lookup through servicemanager, ping, a call with the
 // caller's pid/uid as the driver reports them (also after the caller changes
@@ -56,6 +61,18 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <ifaddrs.h>
+#include <linux/bpf.h>
+#include <linux/fib_rules.h>
+#include <linux/inet_diag.h>
+#include <linux/netfilter/nfnetlink.h>
+#include <linux/netfilter/nfnetlink_log.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -859,15 +876,279 @@ static int asdev(void) {
   return fails != 0;
 }
 
+// ---- what netd needs from the kernel (measured, not emulated yet) --------------
+// Android 12's netd (system/netd/server: main.cpp, Controllers.cpp,
+// TrafficController.cpp, NetlinkManager.cpp, NFLogListener.cpp) exits if any
+// of these fail: the bpf maps bpfloader pins, attaching its programs to the
+// cgroup v2 root, the list of interfaces, a uevent and a route netlink socket
+// bound to their groups, a netfilter netlink socket for NFLOG; and the
+// framework expects iptables, ip rules and routes, socket marks and
+// /proc/sys/net to work. Each line says what this process got.
+static void info(const char *what, const char *d) {
+  printf("  [INFO] netd needs: %s: %s\n", what, d);
+  fflush(stdout);
+}
+static const char *res(long r, char *b, size_t n) {
+  if (r >= 0) snprintf(b, n, "ok");
+  else snprintf(b, n, "%s", strerror((int)-r));
+  return b;
+}
+
+// A request on a netlink socket, the replies read until DONE or an error
+// (1 s at most). Returns the number of data messages, or -errno (the kernel's
+// NLMSG_ERROR, or a failed send).
+static long nl_ask(int fd, struct nlmsghdr *req) {
+  struct sockaddr_nl k = {.nl_family = AF_NETLINK};
+  if (sendto(fd, req, req->nlmsg_len, 0, (struct sockaddr *)&k, sizeof k) < 0) return -errno;
+  long n = 0;
+  char buf[16384] __attribute__((aligned(4)));
+  for (;;) {
+    ssize_t got = recv(fd, buf, sizeof buf, 0);
+    if (got < 0) return errno == EAGAIN ? (n ? n : -ETIMEDOUT) : -errno;
+    for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, (size_t)got); h = NLMSG_NEXT(h, got)) {
+      if (h->nlmsg_type == NLMSG_DONE) return n;
+      if (h->nlmsg_type == NLMSG_ERROR) {
+        int e = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+        return e ? e : n;
+      }
+      n++;
+    }
+  }
+}
+
+// A netlink socket as netd's NetlinkManager::setupSocket opens one: receive
+// buffer (SO_RCVBUFFORCE, else SO_RCVBUF), SO_PASSCRED, bound to groups.
+static int nl_setup(int proto, unsigned groups, char *d, size_t n) {
+  char e1[64], e2[64], e3[64], e4[64];
+  int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, proto);
+  if (fd < 0) {
+    snprintf(d, n, "socket: %s", strerror(errno));
+    return -1;
+  }
+  int sz = 64 * 1024, on = 1;
+  long force = setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &sz, sizeof sz) ? -errno : 0;
+  long plain = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz) ? -errno : 0;
+  long cred = setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof on) ? -errno : 0;
+  struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = groups};
+  long b = bind(fd, (struct sockaddr *)&a, sizeof a) ? -errno : 0;
+  snprintf(d, n, "socket ok, SO_RCVBUFFORCE %s, SO_RCVBUF %s, SO_PASSCRED %s, bind to groups %#x %s",
+           res(force, e1, sizeof e1), res(plain, e2, sizeof e2), res(cred, e3, sizeof e3), groups,
+           res(b, e4, sizeof e4));
+  struct timeval tv = {.tv_sec = 1};
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  return fd;
+}
+
+static int net(void) {
+  char d[512], e1[64], e2[64], e3[64];
+
+  // bpfloader's maps, netd's TrafficController::initMaps.
+  union bpf_attr ba;
+  memset(&ba, 0, sizeof ba);
+  ba.map_type = BPF_MAP_TYPE_HASH;
+  ba.key_size = 8;
+  ba.value_size = 8;
+  ba.max_entries = 16;
+  long r = syscall(__NR_bpf, BPF_MAP_CREATE, &ba, sizeof ba);
+  long bpf_err = r < 0 ? -errno : 0;
+  if (r >= 0) close((int)r);
+  memset(&ba, 0, sizeof ba);
+  ba.pathname = (uint64_t)(uintptr_t) "/sys/fs/bpf/map_netd_cookie_tag_map";
+  r = syscall(__NR_bpf, BPF_OBJ_GET, &ba, sizeof ba);
+  long get_err = r < 0 ? -errno : 0;
+  if (r >= 0) close((int)r);
+  snprintf(d, sizeof d, "BPF_MAP_CREATE (hash) %s; BPF_OBJ_GET of netd's cookie map %s", res(bpf_err, e1, sizeof e1),
+           res(get_err, e2, sizeof e2));
+  info("bpf maps (bpf(2))", d);
+
+  // NetlinkManager::start: uevents and route events (fatal), NFLOG quota and
+  // the strict-mode netfilter socket (logged).
+  int fd = nl_setup(NETLINK_KOBJECT_UEVENT, 0xffffffff, d, sizeof d);
+  info("a uevent netlink socket (NETLINK_KOBJECT_UEVENT)", d);
+  if (fd >= 0) close(fd);
+  unsigned rgroups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE |
+                     (1u << (RTNLGRP_ND_USEROPT - 1));
+  fd = nl_setup(NETLINK_ROUTE, rgroups, d, sizeof d);
+  info("a route netlink socket, bound to netd's groups (NETLINK_ROUTE)", d);
+  if (fd >= 0) close(fd);
+  fd = nl_setup(NETLINK_NETFILTER, 0, d, sizeof d);
+  info("netd's strict-mode netfilter socket (NETLINK_NETFILTER)", d);
+  if (fd >= 0) close(fd);
+
+  // The interfaces: the route netlink dumps (if_nameindex, getifaddrs), then
+  // what netd's RouteController changes (ip rules): a rule that isn't there
+  // is deleted, so the kernel says ENOENT if it allows the request at all.
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (fd >= 0) {
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    struct {
+      struct nlmsghdr h;
+      struct ifinfomsg i;
+    } link = {.h = {.nlmsg_len = sizeof link, .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 1},
+              .i = {.ifi_family = AF_UNSPEC}};
+    long links = nl_ask(fd, &link.h);
+    struct {
+      struct nlmsghdr h;
+      struct ifaddrmsg a;
+    } addr = {.h = {.nlmsg_len = sizeof addr, .nlmsg_type = RTM_GETADDR, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 2},
+              .a = {.ifa_family = AF_UNSPEC}};
+    long addrs = nl_ask(fd, &addr.h);
+    struct {
+      struct nlmsghdr h;
+      struct fib_rule_hdr f;
+      struct rtattr pa;
+      uint32_t prio;
+    } rule = {.h = {.nlmsg_len = sizeof rule, .nlmsg_type = RTM_DELRULE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK, .nlmsg_seq = 3},
+              .f = {.family = AF_INET, .action = FR_ACT_TO_TBL},
+              .pa = {.rta_len = RTA_LENGTH(sizeof(uint32_t)), .rta_type = FRA_PRIORITY},
+              .prio = 31987};
+    long del = nl_ask(fd, &rule.h);
+    char l[64], a[64];
+    if (links >= 0) snprintf(l, sizeof l, "%ld", links); else res(links, l, sizeof l);
+    if (addrs >= 0) snprintf(a, sizeof a, "%ld", addrs); else res(addrs, a, sizeof a);
+    snprintf(d, sizeof d, "RTM_GETLINK dump: %s; RTM_GETADDR dump: %s; RTM_DELRULE of a rule that isn't there: %s", l, a,
+             res(del, e1, sizeof e1));
+    close(fd);
+  } else {
+    snprintf(d, sizeof d, "socket: %s", strerror(errno));
+  }
+  info("the interfaces and ip rules, over route netlink", d);
+  struct ifaddrs *ifa = NULL;
+  int gi = getifaddrs(&ifa);
+  int nifa = 0;
+  for (struct ifaddrs *i = ifa; i; i = i->ifa_next) nifa++;
+  if (ifa) freeifaddrs(ifa);
+  char names[200] = "";
+  DIR *dir = opendir("/sys/class/net");
+  int dir_err = dir ? 0 : errno;
+  struct dirent *de;
+  while (dir && (de = readdir(dir))) {
+    if (de->d_name[0] == '.') continue;
+    if (names[0]) strncat(names, ",", sizeof names - strlen(names) - 1);
+    strncat(names, de->d_name, sizeof names - strlen(names) - 1);
+  }
+  if (dir) closedir(dir);
+  snprintf(d, sizeof d, "getifaddrs %s (%d entries); /sys/class/net %s%s%s%s; if_nametoindex(lo) %u",
+           gi ? strerror(errno) : "ok", nifa, dir ? "lists " : "", dir ? names : strerror(dir_err),
+           dir && !names[0] ? "(nothing)" : "", "", if_nametoindex("lo"));
+  info("the interfaces, as netd's InterfaceController and bionic list them", d);
+
+  // NFLogListener (fatal): a netfilter netlink socket, then NFLOG's
+  // configuration, asked with an ACK. netd sends PF_UNBIND first; this sends
+  // UNBIND for a group no one uses, which the kernel checks the same way
+  // (CAP_NET_ADMIN) and which changes nothing if allowed (it answers ENODEV).
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_NETFILTER);
+  if (fd >= 0) {
+    int on = 1;
+    long ts = setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &on, sizeof on) ? -errno : 0;
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK};
+    long b = bind(fd, (struct sockaddr *)&a, sizeof a) ? -errno : 0;
+    int fl = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    struct {
+      struct nlmsghdr h;
+      struct nfgenmsg g;
+      struct nlattr a;
+      struct nfulnl_msg_config_cmd c;
+      uint8_t pad[3];
+    } cfg = {.h = {.nlmsg_len = sizeof cfg, .nlmsg_type = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG,
+                   .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK, .nlmsg_seq = 4},
+             .g = {.nfgen_family = AF_UNSPEC, .version = NFNETLINK_V0, .res_id = htons(65001)},
+             .a = {.nla_len = NLA_HDRLEN + sizeof(struct nfulnl_msg_config_cmd), .nla_type = NFULA_CFG_CMD},
+             .c = {.command = NFULNL_CFG_CMD_UNBIND}};
+    long ack = nl_ask(fd, &cfg.h);
+    snprintf(d, sizeof d, "socket ok, SO_TIMESTAMP %s, bind %s, NFLOG configuration (UNBIND of an unused group) answered %s", res(ts, e1, sizeof e1),
+             res(b, e2, sizeof e2), res(ack, e3, sizeof e3));
+    close(fd);
+  } else {
+    snprintf(d, sizeof d, "socket: %s", strerror(errno));
+  }
+  info("NFLOG, for netd's wakeup and quota alerts (NETLINK_NETFILTER)", d);
+
+  // TrafficController's socket-destroy listener and XfrmController (logged).
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_INET_DIAG);
+  long diag = fd < 0 ? -errno : 0;
+  if (fd >= 0) {
+    struct timeval tv = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    struct {
+      struct nlmsghdr h;
+      struct inet_diag_req_v2 q;
+    } q = {.h = {.nlmsg_len = sizeof q, .nlmsg_type = SOCK_DIAG_BY_FAMILY, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 5},
+           .q = {.sdiag_family = AF_INET, .sdiag_protocol = IPPROTO_TCP, .idiag_states = ~0u}};
+    diag = nl_ask(fd, &q.h);
+    close(fd);
+  }
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_XFRM);
+  long xfrm = fd < 0 ? -errno : 0;
+  if (fd >= 0) close(fd);
+  char dg[64];
+  if (diag >= 0) snprintf(dg, sizeof dg, "%ld sockets", diag); else res(diag, dg, sizeof dg);
+  snprintf(d, sizeof d, "sock_diag TCP dump: %s; an xfrm socket: %s", dg, res(xfrm, e1, sizeof e1));
+  info("socket destroy events and IPsec (NETLINK_INET_DIAG, NETLINK_XFRM)", d);
+
+  // iptables-restore: netfilter's tables through a raw socket.
+  fd = socket(AF_INET, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_RAW);
+  long raw = fd < 0 ? -errno : 0;
+  long gi_err = 1;
+  if (fd >= 0) {
+    struct {
+      char name[32];
+      unsigned int valid_hooks, hook_entry[5], underflow[5], num_entries, size;
+    } info_ = {.name = "filter"};
+    socklen_t len = sizeof info_;
+    gi_err = getsockopt(fd, IPPROTO_IP, 64 /* IPT_SO_GET_INFO */, &info_, &len) ? -errno : 0;
+    close(fd);
+  }
+  snprintf(d, sizeof d, "a raw socket %s%s%s", res(raw, e1, sizeof e1), raw ? "" : ", IPT_SO_GET_INFO (filter) ",
+           raw ? "" : res(gi_err, e2, sizeof e2));
+  info("iptables (a raw socket, IPT_SO_*)", d);
+
+  // Socket marks (netd's fwmark server, the DNS resolver) and binding to
+  // an interface; /proc/sys/net, which netd writes at start.
+  fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  unsigned mark = 0x10064;
+  long m = fd < 0 ? -errno : setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof mark) ? -errno : 0;
+  long bd = fd < 0 ? -errno : setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) ? -errno : 0;
+  if (fd >= 0) close(fd);
+  snprintf(d, sizeof d, "SO_MARK %s, SO_BINDTODEVICE %s", res(m, e1, sizeof e1), res(bd, e2, sizeof e2));
+  info("socket marks and interfaces (setsockopt)", d);
+  static const char *const knobs[] = {"/proc/sys/net/ipv4/fwmark_reflect", "/proc/sys/net/ipv6/conf/all/accept_ra",
+                                      "/proc/sys/net/ipv4/tcp_fwmark_accept"};
+  d[0] = 0;
+  for (size_t k = 0; k < sizeof knobs / sizeof *knobs; k++) {
+    char v[32] = "";
+    int rfd = open(knobs[k], O_RDONLY | O_CLOEXEC);
+    int re = rfd < 0 ? errno : 0;
+    if (rfd >= 0) {
+      ssize_t got = read(rfd, v, sizeof v - 1);
+      v[got > 0 ? got : 0] = 0;
+      v[strcspn(v, "\n")] = 0;
+      close(rfd);
+    }
+    int wfd = open(knobs[k], O_WRONLY | O_CLOEXEC);
+    int we = wfd < 0 ? errno : 0;
+    if (wfd >= 0) close(wfd);
+    snprintf(d + strlen(d), sizeof d - strlen(d), "%s%s: read %s%s%s, write %s", k ? "; " : "", knobs[k] + 10,
+             re ? strerror(re) : "\"", re ? "" : v, re ? "" : "\"", we ? strerror(we) : "ok");
+  }
+  info("/proc/sys/net", d);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   self_exe = argv[0];
   if (argc == 2 && !strcmp(argv[1], "egl")) return egl();
   if (argc == 2 && !strcmp(argv[1], "asdev")) return asdev();
+  if (argc == 2 && !strcmp(argv[1], "net")) return net();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl | asdev\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl | asdev | net\n", argv[0]);
     return 2;
   }
   load_platform_api();
