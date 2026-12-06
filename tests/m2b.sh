@@ -17,7 +17,8 @@
 #   [MOS_RENDER=mos-render] sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
 #
 # With MOS_RENDER (a host program: render/mos_render.cpp) the VM boots with
-# its renderer (mos-run -g), and the guest's EGL must come up on it.
+# its renderer (mos-run -g), and the guest's EGL must come up on it and draw
+# (a pbuffer cleared and read back).
 # The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
 # copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
 # Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
@@ -165,6 +166,9 @@ egl=$(vm /data/local/tmp/mos-bindertest egl)
 if [ -n "${MOS_RENDER:-}" ]; then
   check "the guest's own EGL (the emulator's) comes up on the VM's renderer (gfxstream)" \
     "mos-bindertest egl: $egl" -E 'eglInitialize 1 .*EGL 1\.4, [1-9][0-9]* configs'
+  check "the guest draws on it: a GLES 2 pbuffer, cleared and read back" "mos-bindertest egl: $egl" -F "(as cleared)"
+  echo "  [INFO] $(grep -m1 'renderer ready' "$G/.mos/render.log" 2>/dev/null | sed 's/^.*mos-render: //')"
+  echo "  [INFO] the guest's GL: $(printf '%s\n' "$egl" | sed -n 's/^GL_RENDERER \(.*\); cleared.*/\1/p')"
 else
   check "the guest's own EGL (the emulator's) reaches the host's renderer service (opengles)" \
     "$(cat "$G/.mos/pipe.log" 2>&1; echo "mos-bindertest egl: $egl")" \

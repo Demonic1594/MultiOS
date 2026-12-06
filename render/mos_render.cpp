@@ -48,7 +48,7 @@
 
 #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
-#include "FrameBuffer.h"
+#include "host-common/RefcountPipe.h"
 #include "host-common/opengles.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/Renderer.h"
@@ -276,7 +276,17 @@ static void serve_refcount(int fd, std::string first) {
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
   }
-  if (ok && handle) gfxstream::FrameBuffer::getFB()->onLastColorBufferRef(handle);
+  // The emulator's own refcount pipe, in the library: closing it calls the
+  // callback the renderer registered, which drops the color buffer. (Not
+  // FrameBuffer::getFB() from here: an inline read of the library's static,
+  // which this program would see through a copy of its own, always null.)
+  if (ok && handle) {
+    static android::emulation::RefcountPipe::Service service;
+    auto *ref = service.create(nullptr, nullptr, ANDROID_PIPE_DEFAULT);
+    AndroidPipeBuffer buf = {reinterpret_cast<uint8_t *>(&handle), sizeof handle};
+    ref->onGuestSend(&buf, 1, nullptr);
+    ref->onGuestClose(PIPE_CLOSE_GRACEFUL);  // deletes it
+  }
   close(fd);
 }
 

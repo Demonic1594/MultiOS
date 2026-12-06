@@ -32,10 +32,12 @@ import java.nio.charset.StandardCharsets;
 /**
  * Runs the milestone tests from inside an ordinary app: M1, the loader
  * (tests/m1.sh), then M2, binder between guest processes (tests/m2.sh), then
- * M2b, the guest's own init booting (tests/m2b.sh).
+ * M2b, the guest's own init booting (tests/m2b.sh), without and then with the
+ * VM's renderer (M3: gfxstream on the phone's GPU).
  *
- * <p>The only file the app executes is mos-run, shipped as lib/ABI/libmosrun.so
- * and unpacked by Android into the read-only native library dir. The guest
+ * <p>The only files the app executes are mos-run and mos-render, shipped as
+ * lib/ABI/libmosrun.so and libmosrender.so and unpacked by Android into the
+ * read-only native library dir. The guest
  * tree (and mos-bindertest, a guest program) goes into the app's private
  * files: an app targeting SDK 29+ may map those executable but not execve
  * them, which is all our loader needs.
@@ -124,6 +126,7 @@ public class Main extends Activity {
 
     PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
     String mosRun = getApplicationInfo().nativeLibraryDir + "/libmosrun.so";
+    String mosRender = getApplicationInfo().nativeLibraryDir + "/libmosrender.so";
     line("== App ==");
     line("  " + getPackageName() + " " + pi.versionName + ", targetSdk "
         + getApplicationInfo().targetSdkVersion + ", ABI " + Build.SUPPORTED_ABIS[0]);
@@ -148,19 +151,24 @@ public class Main extends Activity {
     }
 
     int status = 0;
+    // {title, MOS_RENDER or "", script, arguments...}
     String[][] tests = {
-      {"m1.sh", mosRun, guest.getPath()},
-      {"m2.sh", mosRun, guest.getPath(), bindertest.getPath()},
-      {"m2b.sh", mosRun, guest.getPath(), bindertest.getPath()},
+      {"m1.sh", "", "m1.sh", mosRun, guest.getPath()},
+      {"m2.sh", "", "m2.sh", mosRun, guest.getPath(), bindertest.getPath()},
+      {"m2b.sh", "", "m2b.sh", mosRun, guest.getPath(), bindertest.getPath()},
+      {"m2b.sh with the renderer (mos-render)", mosRender, "m2b.sh", mosRun, guest.getPath(),
+        bindertest.getPath()},
     };
     for (String[] t : tests) {
-      String[] cmd = new String[t.length + 1];
+      String[] cmd = new String[t.length - 1];
       cmd[0] = "/system/bin/sh";
-      cmd[1] = new File(work, t[0]).getPath();
-      System.arraycopy(t, 1, cmd, 2, t.length - 1);
+      cmd[1] = new File(work, t[2]).getPath();
+      System.arraycopy(t, 3, cmd, 2, t.length - 3);
       line("");
       line("#### " + t[0]);
-      Process p = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true).start();
+      ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
+      if (!t[1].isEmpty()) pb.environment().put("MOS_RENDER", t[1]);
+      Process p = pb.start();
       try (BufferedReader r = new BufferedReader(
           new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
         for (String s; (s = r.readLine()) != null; ) line(s);

@@ -5,8 +5,9 @@
      (for `run-as` in CI) come from aapt2 flags there. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.demonic1594.multios.m1test">
-    <!-- extractNativeLibs: mos-run ships as lib/<abi>/libmosrun.so and must be
-         unpacked to the native library dir, the one place an app may execve. -->
+    <!-- extractNativeLibs: mos-run and mos-render ship as lib/<abi>/libmosrun.so
+         and libmosrender.so and must be unpacked to the native library dir, the
+         one place an app may execve. -->
     <application
         android:label="MultiOS tests"
         android:allowBackup="false"

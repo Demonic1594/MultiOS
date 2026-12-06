@@ -138,6 +138,17 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
+- **M3 step 3 (the renderer on the phone): BUILT, phone to confirm**
+  (`docs/M3.md`): `render/build.sh android-arm64|android-x86_64` builds
+  gfxstream with the NDK (its CMake + `render/gfxstream-android.patch`) and
+  links `mos-render` with it into one program
+  (`build/mos-render-android-ABI`, ~5.5 MB, NDK libraries only). The test app
+  ships it as `lib/ABI/libmosrender.so` and runs M2b a second time with it
+  (`MOS_RENDER`); the kit too. `mos-bindertest egl` now draws (a pbuffer
+  cleared and read back): 40 checks with a renderer. Fixed on the way: the
+  renderer crashed freeing the first color buffer (a copy relocation of
+  `FrameBuffer::s_theFrameBuffer`); it now frees them through the library's
+  `refcount` pipe service.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
@@ -166,10 +177,11 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 step 3 (`docs/M3.md`): the renderer on the phone. gfxstream built
-   with the NDK, run in the app's process (it owns the SurfaceView's
-   window), accepting the same hand-overs on `.mos/render`; then step 4
-   (frames into the SurfaceView, `/dev/input` for system_server).
+1. M3 step 3 (`docs/M3.md`): confirm the renderer on the phone (the test
+   app's second M2b run; the renderer's GL strings should name the phone's
+   GPU). Then step 4: frames into a SurfaceView (the renderer hands
+   `AHardwareBuffer`s to the app, or moves into its process), and
+   `/dev/input` for system_server.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:
@@ -181,6 +193,8 @@ screen; M5 the P0 identity features.
 
 ## Local development
 - NDK r27c: `ANDROID_NDK_HOME=... ci/build.sh`.
+- The renderer for Android: `ANDROID_NDK_HOME=... render/build.sh
+  android-arm64` (a few minutes; needs cmake, ninja, patch).
 - The renderer (Linux): `render/build.sh` (gfxstream at pinned commits,
   ~20 min the first time; needs ninja, g++, libegl-dev, libgles-dev,
   zlib1g-dev, and Mesa's EGL at run time), then

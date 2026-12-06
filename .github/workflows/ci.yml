@@ -15,6 +15,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build (Android NDK + host)
         run: ci/build.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/gfxstream-android
+            !build/gfxstream-android/out-*
+          key: gfxstream-android-${{ hashFiles('render/build.sh', 'render/gfxstream-android.patch') }}
+      - name: Build mos-render for Android (gfxstream with the NDK)
+        run: |
+          sudo apt-get install -y -q ninja-build
+          render/build.sh android-x86_64
+          render/build.sh android-arm64
       - name: M0 probe on x86_64 Linux
         run: cd build && ./probe-host
       - uses: actions/cache@v4
@@ -48,6 +59,7 @@ jobs:
             build/probe-android-x86_64
             build/mos-run-android-x86_64
             build/mos-bindertest-android-x86_64
+            build/mos-render-android-x86_64
             build/guest-x86_64.tar.gz
             build/multios-test-x86_64.apk
       - uses: actions/upload-artifact@v4
@@ -56,6 +68,7 @@ jobs:
           path: |
             build/mos-run-android-arm64
             build/mos-bindertest-android-arm64
+            build/mos-render-android-arm64
 
   # M3 step 2: the VM's renderer (gfxstream's host renderer, render/build.sh)
   # on Mesa's llvmpipe, and the guest's own EGL coming up on it.
@@ -153,6 +166,7 @@ jobs:
           mkdir kit-out
           cp build/mos-run-android-arm64 kit-out/mos-run
           cp build/mos-bindertest-android-arm64 kit-out/mos-bindertest
+          cp build/mos-render-android-arm64 kit-out/mos-render
           cp build/guest-arm64.tar.gz kit/run.sh tests/m1.sh tests/m2.sh tests/m2b.sh kit-out/
           ls -la kit-out
       - uses: actions/cache@v4
@@ -185,7 +199,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: M0 probe + M1 loader + M2 binder + M2b init tests on Android 12 emulator (adb shell, then the test app)
+      - name: M0 probe + M1 loader + M2 binder + M2b init tests on Android 12 emulator (adb shell, then the test app, with the renderer too)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 31

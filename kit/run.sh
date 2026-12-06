@@ -1,7 +1,8 @@
 #!/bin/sh
 # MultiOS phone kit: the milestone tests (M1: real Android 12 programs from a
 # guest tree through our userland loader; M2: binder between guest processes;
-# M2b: the guest's own init boots and starts servicemanager).
+# M2b: the guest's own init boots and starts servicemanager, without and then
+# with the VM's renderer, gfxstream on the phone's GPU).
 # In Termux:
 #
 #   termux-setup-storage
@@ -10,7 +11,7 @@
 #
 # The output is also saved to Download/multios-out.txt for sharing.
 cd "$(dirname "$0")" || exit 1
-chmod 755 mos-run
+chmod 755 mos-run mos-render
 rm -rf guest && mkdir guest && tar -xzf guest-arm64.tar.gz -C guest || exit 1
 tests() {
   sh m1.sh ./mos-run ./guest
@@ -22,7 +23,10 @@ tests() {
   sh m2b.sh ./mos-run ./guest ./mos-bindertest
   m2b=$?
   echo
-  echo "M1 exit status $m1, M2 exit status $m2, M2b exit status $m2b"
+  MOS_RENDER=$PWD/mos-render sh m2b.sh ./mos-run ./guest ./mos-bindertest
+  m2br=$?
+  echo
+  echo "M1 exit status $m1, M2 exit status $m2, M2b exit status $m2b, with the renderer $m2br"
 }
 out=/storage/emulated/0/Download/multios-out.txt
 if [ -d /storage/emulated/0/Download ] && touch "$out" 2>/dev/null; then

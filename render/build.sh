@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Build mos-render (render/mos_render.cpp) for a Linux development machine:
-# gfxstream's host renderer, at pinned AOSP commits, built standalone with
-# its own CMake (docs/M3.md), then mos-render linked against it.
+# Build mos-render (render/mos_render.cpp): gfxstream's host renderer, at
+# pinned AOSP commits, built standalone with its own CMake (docs/M3.md), and
+# mos-render with it.
 #
-#   render/build.sh [WORK_DIR]        (default: build/gfxstream)
+#   render/build.sh [WORK_DIR]                    a Linux development machine
+#   render/build.sh android-arm64|android-x86_64  Android, with the NDK
 #
-# Output: build/mos-render and build/libgfxstream_backend.so next to it (it
-# finds the library through its rpath, $ORIGIN). The library is built once
-# per set of pinned commits (WORK_DIR/lib keeps it, with the headers in the
-# sources: all mos-render needs; WORK_DIR/out is only the build). Needs git, cmake, ninja,
-# g++ (gfxstream's code doesn't build with this clang), python3, zlib and the
+# Linux (WORK_DIR default build/gfxstream): build/mos-render and
+# build/libgfxstream_backend.so next to it (it finds the library through its
+# rpath, $ORIGIN). The library is built once per set of pinned commits
+# (WORK_DIR/lib keeps it, with the headers in the sources: all mos-render
+# needs; WORK_DIR/out is only the build). Needs git, cmake, ninja, g++
+# (gfxstream's code doesn't build with this clang), python3, zlib and the
 # EGL/GLES headers (Debian/Ubuntu: libegl-dev libgles-dev zlib1g-dev); at run
 # time an EGL with GLES, e.g. Mesa's (libegl-mesa0 libgl1-mesa-dri: llvmpipe
 # when there is no GPU).
+#
+# Android (sources in build/gfxstream-android, patched by
+# render/gfxstream-android.patch: gfxstream's CMake has no Android host): one
+# program, build/mos-render-android-ABI, with the backend linked in. It needs
+# only the NDK's libraries and, at run time, the system's EGL and GLES (the
+# phone's GPU). Needs git, cmake, ninja, patch, python3 and the NDK
+# ($ANDROID_NDK_LATEST_HOME or $ANDROID_NDK_HOME). A few minutes from scratch.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 GFXSTREAM=d047a57228332d995d36600792fa9ccc26cf8ae6
@@ -20,23 +29,29 @@ AEMU=3c1ced8a369417db591eb7cd083af5bb2c317975
 PROTOCOLS=0bebf63629eabe6837775243b1a157946b5fa22e
 FLATBUFFERS=2023cbb0ba66b35be44da6d3ea3278d04cf52b25
 LIBDRM=aa85ef05e1c3f8a79ef269761119bdc22e52e167
-W=${1:-build/gfxstream}
+AOSP=https://android.googlesource.com/platform
+STAMP="$GFXSTREAM $AEMU $PROTOCOLS $FLATBUFFERS $LIBDRM"
+
+case ${1:-} in
+  android-arm64) target=android abi=arm64-v8a short=arm64; shift ;;
+  android-x86_64) target=android abi=x86_64 short=x86_64; shift ;;
+  *) target=linux ;;
+esac
+if [ $target = android ]; then W=build/gfxstream-android; else W=${1:-build/gfxstream}; fi
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
-AOSP=https://android.googlesource.com/platform
 
-STAMP="$GFXSTREAM $AEMU $PROTOCOLS $FLATBUFFERS $LIBDRM"
-if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/null)" != "$STAMP" ]; then
-  # gfxstream's AOSP layout: hardware/google/{gfxstream,aemu}, external/*.
-  fetch() {  # DIR URL COMMIT
-    local d="$W/$1"
-    if [ "$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null || true)" = "$3" ]; then return; fi
-    rm -rf "$d"
-    git init -q "$d"
-    git -C "$d" remote add origin "$2"
-    git -C "$d" fetch -q --depth 1 origin "$3"
-    git -C "$d" checkout -q FETCH_HEAD
-  }
+# gfxstream's AOSP layout: hardware/google/{gfxstream,aemu}, external/*.
+fetch() {  # DIR URL COMMIT
+  local d="$W/$1"
+  if [ "$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null || true)" = "$3" ]; then return; fi
+  rm -rf "$d"
+  git init -q "$d"
+  git -C "$d" remote add origin "$2"
+  git -C "$d" fetch -q --depth 1 origin "$3"
+  git -C "$d" checkout -q FETCH_HEAD
+}
+sources() {  # EGL_HEADERS: the directory with EGL/ and KHR/
   fetch hardware/google/gfxstream "$AOSP/hardware/google/gfxstream" $GFXSTREAM
   fetch hardware/google/aemu "$AOSP/hardware/google/aemu" $AEMU
   fetch external/gfxstream-protocols "$AOSP/external/gfxstream-protocols" $PROTOCOLS
@@ -44,7 +59,34 @@ if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/n
   fetch external/libdrm "$AOSP/external/libdrm" $LIBDRM
   # ANGLE only provides the EGL headers here: the system's (Khronos) ones.
   mkdir -p "$W/external/angle/include"
-  [ -d "$W/external/angle/include/EGL" ] || cp -r /usr/include/EGL /usr/include/KHR "$W/external/angle/include/"
+  [ -d "$W/external/angle/include/EGL" ] || cp -r "$1/EGL" "$1/KHR" "$W/external/angle/include/"
+}
+
+if [ $target = android ]; then
+  NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME}}"
+  sources "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+  # The patch, once per set of sources and version of the patch.
+  want="$STAMP $(sha256sum <render/gfxstream-android.patch | cut -d' ' -f1)"
+  if [ "$(cat "$W/patched" 2>/dev/null)" != "$want" ]; then
+    git -C "$W/hardware/google/gfxstream" checkout -q -- .
+    git -C "$W/hardware/google/aemu" checkout -q -- .
+    patch -s -p1 -d "$W/hardware/google" <"$PWD/render/gfxstream-android.patch"
+    echo "$want" >"$W/patched"
+  fi
+  cmake -S "$W/hardware/google/gfxstream" -B "$W/out-$short" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$abi \
+    -DANDROID_PLATFORM=android-29 -DDEPENDENCY_RESOLUTION=AOSP -DBUILD_STANDALONE=ON \
+    -DMOS_RENDER_SOURCE="$PWD/render/mos_render.cpp" -DMOS_RENDER_INCLUDE="$PWD/runtime" >"$W/cmake-$short.log"
+  ninja -C "$W/out-$short" -j"$(nproc)" mos-render
+  mkdir -p build
+  "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+    -o "build/mos-render-android-$short" "$W/out-$short/mos-render"
+  ls -la "build/mos-render-android-$short"
+  exit
+fi
+
+if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/null)" != "$STAMP" ]; then
+  sources /usr/include
   # g++ 13 warns where gfxstream's -Werror was set for clang.
   for f in host/CMakeLists.txt host/vulkan/CMakeLists.txt; do
     f=$W/hardware/google/gfxstream/$f

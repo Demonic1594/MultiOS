@@ -3,7 +3,8 @@
 # M0 probe, then the M1 loader, M2 binder and M2b init tests with a guest tree
 # built from the same Android 12 image the emulator runs: first from
 # `adb shell` (SELinux domain shell), then from inside the test app (domain
-# untrusted_app).
+# untrusted_app), which runs M2b again with the VM's renderer (mos-render, on
+# the emulator's own GLES, as it runs on a phone's GPU).
 set -euo pipefail
 adb shell getprop ro.build.version.sdk
 adb push build/probe-android-x86_64 /data/local/tmp/probe
@@ -39,7 +40,7 @@ for _ in $(seq 1 150); do
   sleep 2
 done
 adb shell run-as "$pkg" cat files/test-out.txt 2>/dev/null | tr -d '\r' | tee build/emulator-app-output.txt || true
-if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 3 ]; then
+if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ]; then
   echo "app test failed (exit status '${status:-none}'); logcat:"
   adb logcat -d -s MultiOS:V AndroidRuntime:E | tail -80
   adb logcat -d | grep 'avc:.*untrusted_app' | tail -40 || true

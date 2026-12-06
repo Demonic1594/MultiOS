@@ -13,8 +13,9 @@
 //                                (DIR: a writable guest directory); same output
 //   mos-bindertest egl           eglInitialize with the guest's own EGL (the
 //                                emulator's, through the goldfish pipe: tests/m2b.sh
-//                                reads what reached the VM's pipe server), and the
-//                                number of configs the renderer offers
+//                                reads what reached the VM's pipe server), the
+//                                number of configs the renderer offers, and with a
+//                                renderer a pbuffer cleared and read back (GLES 2)
 //   mos-bindertest asdev         the goldfish address space device, as Android 12's
 //                                gralloc uses it (block, host pings, a mapping
 //                                another process shares, freeing); same output
@@ -32,6 +33,8 @@
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
+#include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <grp.h>
@@ -704,29 +707,81 @@ static int kernel(void) {
 
 // The guest's EGL: libEGL loads the driver ro.hardware.egl names, the
 // emulator's (libEGL_emulation), whose eglInitialize connects to the host's
-// renderer through the goldfish pipe (docs/M3.md). Prints what it returns.
+// renderer through the goldfish pipe (docs/M3.md). Prints what it returns,
+// then, if it came up, draws: a GLES 2 context on a small pbuffer, cleared to
+// a color and read back, all of it done by the renderer.
+#define GL_SYM(lib, name) __typeof__(name) *p_##name = (__typeof__(name) *)dlsym(lib, #name)
 static int egl(void) {
   void *h = dlopen("libEGL.so", RTLD_NOW);
-  if (!h) {
-    printf("dlopen libEGL.so: %s\n", dlerror());
+  void *g = h ? dlopen("libGLESv2.so", RTLD_NOW) : NULL;
+  if (!h || !g) {
+    printf("dlopen libEGL.so, libGLESv2.so: %s\n", dlerror());
     return 1;
   }
-  void *(*get_display)(void *) = (void *(*)(void *))dlsym(h, "eglGetDisplay");
-  unsigned (*initialize)(void *, int *, int *) = (unsigned (*)(void *, int *, int *))dlsym(h, "eglInitialize");
-  unsigned (*get_configs)(void *, void **, int, int *) =
-      (unsigned (*)(void *, void **, int, int *))dlsym(h, "eglGetConfigs");
-  int (*get_error)(void) = (int (*)(void))dlsym(h, "eglGetError");
-  if (!get_display || !initialize || !get_configs || !get_error) {
-    printf("libEGL.so: missing symbols\n");
+  GL_SYM(h, eglGetDisplay);
+  GL_SYM(h, eglInitialize);
+  GL_SYM(h, eglGetConfigs);
+  GL_SYM(h, eglGetError);
+  GL_SYM(h, eglChooseConfig);
+  GL_SYM(h, eglCreatePbufferSurface);
+  GL_SYM(h, eglCreateContext);
+  GL_SYM(h, eglMakeCurrent);
+  GL_SYM(h, eglDestroyContext);
+  GL_SYM(h, eglDestroySurface);
+  GL_SYM(h, eglTerminate);
+  GL_SYM(g, glGetString);
+  GL_SYM(g, glClearColor);
+  GL_SYM(g, glClear);
+  GL_SYM(g, glReadPixels);
+  if (!p_eglGetDisplay || !p_eglInitialize || !p_eglGetConfigs || !p_eglGetError || !p_eglChooseConfig ||
+      !p_eglCreatePbufferSurface || !p_eglCreateContext || !p_eglMakeCurrent || !p_eglDestroyContext ||
+      !p_eglDestroySurface || !p_eglTerminate || !p_glGetString || !p_glClearColor || !p_glClear || !p_glReadPixels) {
+    printf("libEGL.so, libGLESv2.so: missing symbols\n");
     return 1;
   }
-  void *d = get_display(NULL);  // EGL_DEFAULT_DISPLAY
-  int major = 0, minor = 0, configs = 0;
-  unsigned ok = initialize(d, &major, &minor);
-  int error = get_error();
-  if (ok) get_configs(d, NULL, 0, &configs);
+  EGLDisplay d = p_eglGetDisplay(EGL_DEFAULT_DISPLAY);
+  EGLint major = 0, minor = 0, configs = 0;
+  EGLBoolean ok = p_eglInitialize(d, &major, &minor);
+  EGLint error = p_eglGetError();
+  if (ok) p_eglGetConfigs(d, NULL, 0, &configs);
   printf("eglGetDisplay %s, eglInitialize %u (error %#x), EGL %d.%d, %d configs\n", d ? "ok" : "none", ok, error,
          major, minor, configs);
+  if (!ok) return 0;
+
+  static const EGLint want[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                                EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE};
+  static const EGLint size[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+  static const EGLint es2[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+  EGLConfig cfg = NULL;
+  EGLint n = 0;
+  if (!p_eglChooseConfig(d, want, &cfg, 1, &n) || n < 1) {
+    printf("eglChooseConfig (RGBA8888, GLES 2, pbuffer): %d configs, error %#x\n", n, p_eglGetError());
+    return 0;
+  }
+  EGLSurface surface = p_eglCreatePbufferSurface(d, cfg, size);
+  EGLContext ctx = surface != EGL_NO_SURFACE ? p_eglCreateContext(d, cfg, EGL_NO_CONTEXT, es2) : EGL_NO_CONTEXT;
+  EGLBoolean current = ctx != EGL_NO_CONTEXT && p_eglMakeCurrent(d, surface, surface, ctx);
+  if (!current) {
+    printf("pbuffer %s, context %s, eglMakeCurrent %u: error %#x\n", surface != EGL_NO_SURFACE ? "ok" : "none",
+           ctx != EGL_NO_CONTEXT ? "ok" : "none", current, p_eglGetError());
+    return 0;
+  }
+  const char *renderer = (const char *)p_glGetString(GL_RENDERER), *version = (const char *)p_glGetString(GL_VERSION);
+  p_glClearColor(0.25f, 0.5f, 0.75f, 1.0f);  // 64, 128, 191, 255 (to within 1)
+  p_glClear(GL_COLOR_BUFFER_BIT);
+  unsigned char px[4] = {0, 0, 0, 0};
+  p_glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+  static const int want_px[4] = {64, 128, 191, 255};
+  int same = 1;
+  for (int i = 0; i < 4; i++)
+    if (px[i] < want_px[i] - 1 || px[i] > want_px[i] + 1) same = 0;
+  printf("GL_RENDERER \"%s\", GL_VERSION \"%s\"; cleared a pbuffer to 64,128,191,255, read back %u,%u,%u,%u (%s)\n",
+         renderer ? renderer : "(null)", version ? version : "(null)", px[0], px[1], px[2], px[3],
+         same ? "as cleared" : "not as cleared");
+  p_eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  p_eglDestroyContext(d, ctx);
+  p_eglDestroySurface(d, surface);
+  p_eglTerminate(d);
   return 0;
 }
 
