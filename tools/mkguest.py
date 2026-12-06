@@ -13,11 +13,14 @@ root instead of on the host.
       # MINI = just those programs, their interpreter and every library they
       # need (DT_NEEDED closure), plus the files in MINIMAL_EXTRAS
 
+Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs).
+
 Stdlib only. Needs `debugfs` on PATH.
 """
 import argparse
 import glob
 import os
+import re
 import shutil
 import stat
 import struct
@@ -39,6 +42,7 @@ MINIMAL_EXTRAS = (
     "/init.environ.rc", "/system/build.prop", "/system/etc/linker.config.pb",
     "/system/etc/public.libraries.txt", "/apex/apex-info-list.xml",
     "/apex/*/apex_manifest.pb", "/apex/*/etc/linker.config.pb",
+    "/*/etc/selinux/*_contexts",  # service, property, file contexts (servicemanager...)
 )
 # Empty directories a minimal tree still needs.
 MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev")
@@ -419,6 +423,60 @@ def copy_subset(root, out, files, links):
             shutil.copy2(src, dst)
 
 
+# ---- selinuxfs ----------------------------------------------------------------
+SELINUXFS = "/sys/fs/selinux"
+
+
+def make_selinuxfs(root):
+    """Write the guest's /sys/fs/selinux: SELinux present, permissive, allowing
+    everything (the host app sandbox, not the guest's policy, is what isolates
+    a VM). The runtime maps the guest's /sys/fs/selinux here and emulates the
+    rest (runtime/intercept.c: the statfs magic, the `access` transaction
+    file, writes). Class and permission numbers follow the guest's own policy
+    the way the kernel numbers them: classes in `classorder`, a class's common
+    permissions first."""
+    cil = os.path.join(root, "system/etc/selinux/plat_sepolicy.cil")
+    commons, classes, classcommon, order = {}, {}, {}, []
+    with open(cil) as f:
+        for line in f:
+            m = re.match(r"\((common|class) (\S+) \(([^)]*)\)\)", line)
+            if m:
+                (commons if m[1] == "common" else classes)[m[2]] = m[3].split()
+                continue
+            m = re.match(r"\(classcommon (\S+) (\S+)\)", line)
+            if m:
+                classcommon[m[1]] = m[2]
+                continue
+            m = re.match(r"\(classorder \(([^)]*)\)\)", line)
+            if m:
+                order += [c for c in m[1].split() if c != "unordered"]
+    if not order:
+        raise SystemExit(f"{cil}: no classorder")
+    top = os.path.join(root, SELINUXFS.lstrip("/"))
+    shutil.rmtree(top, ignore_errors=True)
+    os.makedirs(top)
+
+    def put(rel, data):
+        path = os.path.join(top, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data.encode() if isinstance(data, str) else data)
+
+    # The status page libselinux maps: version 1, sequence (even: stable),
+    # enforcing, policyload, deny_unknown.
+    put("status", struct.pack("<5I", 1, 0, 0, 0, 0).ljust(4096, b"\0"))
+    for name, value in (("enforce", "0"), ("deny_unknown", "0"), ("reject_unknown", "0"),
+                        ("mls", "1"), ("policyvers", "33"), ("checkreqprot", "0")):
+        put(name, value)
+    for index, name in enumerate(order, 1):
+        put(f"class/{name}/index", str(index))
+        perms = commons.get(classcommon.get(name), []) + classes.get(name, [])
+        os.makedirs(os.path.join(top, f"class/{name}/perms"), exist_ok=True)
+        for value, perm in enumerate(perms, 1):
+            put(f"class/{name}/perms/{perm}", str(value))
+    return len(order)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image")
@@ -449,6 +507,7 @@ def main():
                 os.unlink(img)
             print("apexes:", ", ".join(flatten_apexes(root, tmp)))
         print("relative symlinks:", relativize_symlinks(root))
+    print("selinuxfs classes:", make_selinuxfs(root))
 
     if a.only:
         if not a.out:
@@ -461,6 +520,8 @@ def main():
                 if os.path.isfile(hp):
                     files.add("/" + os.path.relpath(hp, root))
         copy_subset(root, out, files, links)
+        shutil.rmtree(os.path.join(out, SELINUXFS.lstrip("/")), ignore_errors=True)
+        shutil.copytree(os.path.join(root, SELINUXFS.lstrip("/")), os.path.join(out, SELINUXFS.lstrip("/")))
         for d in MINIMAL_DIRS:
             os.makedirs(os.path.join(out, d.lstrip("/")), exist_ok=True)
         print(f"minimal tree: {len(files)} files, {len(links)} symlinks -> {out}")

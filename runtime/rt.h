@@ -53,6 +53,26 @@ long rt_unmap_path(char *s, long len);
 // Forget the guest's SIGSYS handler (exec resets handlers), keeping SIG_IGN.
 void rt_reset_guest_sigsys(void);
 
+// ---- binder (binder.c: guest side; binderd.c: the broker) ---------------------
+// Runtime-private fds (binder connections, buffers, the control socket) live
+// in [rt_fd_base, rt_fd_base + RT_FD_SPAN), where the filter traps ioctl,
+// mmap, close, close_range, dup2 and dup3. A guest binder fd is one of them.
+#define RT_FD_SPAN 256
+extern int rt_fd_base;
+extern int rt_binder_ctl;   // control socket to the broker; -1: no binder
+extern int rt_binder_euid;  // the euid binder reports for us (the guest's view)
+
+// Start the broker (host code; before the guest starts). Returns the control
+// socket or -errno.
+int rt_binderd_start(void);
+long rt_binder_open(int ctx, long flags);  // ctx: MB_CTX_*
+long rt_binder_ioctl(long fd, unsigned long cmd, long arg);
+long rt_binder_mmap(const long a[6]);
+long rt_binder_close(long fd);
+long rt_binder_close_range(unsigned long first, unsigned long last, long flags);
+long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range
+void rt_binder_reset(void);  // exec: forget every binder fd
+
 // ---- loader (loader.c) --------------------------------------------------------
 struct rt_image {
   uintptr_t base;      // load bias (0 for ET_EXEC)

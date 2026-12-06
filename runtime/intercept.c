@@ -8,6 +8,7 @@
 // rt_intercept_install, which runs before the guest starts), no stack
 // protector. See rt.h.
 #define _GNU_SOURCE
+#include "binder_proto.h"
 #include "rt.h"
 
 #include <errno.h>
@@ -18,9 +19,11 @@
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <unistd.h>
 
 #ifndef SYS_SECCOMP
 #define SYS_SECCOMP 1
@@ -86,14 +89,31 @@ static const int trapped[] = {
 
 // Paths that stay on the host: the kernel's views, which the guest shares...
 static const char *const host_prefixes[] = {"/proc", "/sys", "/dev"};
-// ...except the parts of /dev that are Android userspace, which belong to the
-// guest: its system properties, init's sockets (property service, logd...)
-// and binder. Until the runtime provides them they simply don't exist; the
-// guest must never read the host's properties or reach the host's services.
+// ...except the parts that are Android userspace, which belong to the guest:
+// its system properties, init's sockets (property service, logd...) and
+// binder (emulated: see binder_dev). Until the runtime provides them they
+// simply don't exist; the guest must never read the host's properties or
+// reach the host's services. /sys/fs/selinux is the guest's too: a view
+// tools/mkguest.py writes into the guest tree (SELinux present, permissive,
+// allowing everything; the host's policy is not the guest's), completed by
+// selinuxfs_open() and the statfs magic below.
 static const char *const guest_dev[] = {
   "/dev/__properties__", "/dev/socket", "/dev/binder", "/dev/hwbinder",
-  "/dev/vndbinder", "/dev/binderfs",
+  "/dev/vndbinder", "/dev/binderfs", "/sys/fs/selinux",
 };
+// The binder devices, opened through the binder emulation (binder.c). Other
+// calls on these paths (stat, access) see /dev/null, a character device.
+static const struct { const char *path; int ctx; } binder_dev[] = {
+  {"/dev/binder", MB_CTX_BINDER}, {"/dev/hwbinder", MB_CTX_HWBINDER},
+  {"/dev/vndbinder", MB_CTX_VNDBINDER}, {"/dev/binderfs/binder", MB_CTX_BINDER},
+  {"/dev/binderfs/hwbinder", MB_CTX_HWBINDER}, {"/dev/binderfs/vndbinder", MB_CTX_VNDBINDER},
+};
+// What a process's SELinux context (/proc/<pid>/attr/current) reads as. Not
+// the host's (that would give away the app sandbox), and some guest code
+// aborts if it reads nothing (servicemanager's getcon).
+static const char guest_secontext[] = "u:r:kernel:s0";
+#define SELINUXFS "/sys/fs/selinux"
+#define SELINUX_MAGIC 0xf97cff8cUL
 
 static struct rt_guest G;
 volatile long rt_n_trapped, rt_n_foreign;
@@ -160,12 +180,81 @@ RT_NOSSP static int is_proc_exe(const char *p) {
   return mequal(p, "/exe", 5) && pid == rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
 }
 
+RT_NOSSP static int seq(const char *a, const char *b) {
+  while (*a && *a == *b) a++, b++;
+  return *a == *b;
+}
+
+// The binder context a path opens, or -1.
+RT_NOSSP static int binder_ctx(const char *p) {
+  if (!p || p[0] != '/' || rt_binder_ctl < 0) return -1;
+  p = strip_lead(p);
+  for (size_t i = 0; i < sizeof binder_dev / sizeof *binder_dev; i++)
+    if (seq(p, binder_dev[i].path)) return binder_dev[i].ctx;
+  return -1;
+}
+
+// /proc/<...>/attr/<name>: an LSM attribute file.
+RT_NOSSP static int is_lsm_attr(const char *p) {
+  if (!p || p[0] != '/') return 0;
+  p = strip_lead(p);
+  if (!mequal(p, "/proc/", 6)) return 0;
+  const char *last = 0;
+  for (const char *c = p; *c; c++)
+    if (*c == '/') last = c;
+  return last - p >= 11 && mequal(last - 5, "/attr/", 6) && last[1];
+}
+
+RT_NOSSP static long open_lsm_attr(long flags) {
+  long cloexec = (flags & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0;
+  if ((flags & O_ACCMODE) != O_RDONLY)  // setcon & co. succeed and change nothing
+    return rt_syscall(__NR_openat, AT_FDCWD, (long)"/dev/null", flags & (O_ACCMODE | O_CLOEXEC), 0, 0, 0);
+  long fd = rt_syscall(__NR_memfd_create, (long)"attr", cloexec, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  rt_syscall(__NR_write, fd, (long)guest_secontext, sizeof guest_secontext, 0, 0, 0);  // with the NUL, as the kernel's
+  rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+  return fd;
+}
+
+// A path in the guest's selinuxfs: the part after SELINUXFS ("" for the
+// directory itself), or NULL.
+RT_NOSSP static const char *in_selinuxfs(const char *p) {
+  if (!p || p[0] != '/') return 0;
+  p = strip_lead(p);
+  return has_prefix(p, SELINUXFS) ? p + sizeof SELINUXFS - 1 : 0;
+}
+
+// Opens in selinuxfs that its files on disk can't serve. `access` is a
+// transaction file: libselinux writes "scon tcon class" and reads the
+// decision back from the same fd. Here it is a memfd of blanks ending in
+// "allow everything" (in the kernel's format: allowed decided auditallow
+// auditdeny seqno flags); the query overwrites the start and the read that
+// follows skips blanks to the answer. Other writes (setenforce, context
+// checks, policy loads) succeed and change nothing. Returns -ENOENT to let
+// the open go to the file.
+RT_NOSSP static long selinuxfs_open(const char *rest, long flags) {
+  if (seq(rest, "/null")) return rt_syscall(__NR_openat, AT_FDCWD, (long)"/dev/null", flags, 0, 0, 0);
+  if ((flags & O_ACCMODE) == O_RDONLY) return -ENOENT;
+  if (!seq(rest, "/access"))
+    return rt_syscall(__NR_openat, AT_FDCWD, (long)"/dev/null", flags & (O_ACCMODE | O_CLOEXEC), 0, 0, 0);
+  static const char answer[] = "ffffffff ffffffff 0 ffffffff 1 0\n";
+  char blanks[1024];
+  for (size_t i = 0; i < sizeof blanks; i++) blanks[i] = ' ';
+  long fd = rt_syscall(__NR_memfd_create, (long)"selinux-access", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  rt_syscall(__NR_write, fd, (long)blanks, sizeof blanks, 0, 0, 0);
+  rt_syscall(__NR_write, fd, (long)answer, sizeof answer - 1, 0, 0, 0);
+  rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+  return fd;
+}
+
 // Map one guest path. virt: apply /proc/self/exe virtualization (not for
 // symlink targets). Returns p, buf, G.exe_host, or NULL if too long.
 RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int virt) {
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
   if (virt && is_proc_exe(p)) return G.exe_host;
+  if (virt && binder_ctx(p) >= 0) return "/dev/null";
   int guest = 0;
   for (size_t i = 0; i < sizeof guest_dev / sizeof *guest_dev; i++)
     if (has_prefix(p, guest_dev[i])) guest = 1;
@@ -252,6 +341,48 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   } while (0)
 
   switch (nr) {
+    // fds in the runtime's range (the filter traps these calls only for them)
+    case __NR_ioctl:
+      return rt_binder_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
+    case __NR_mmap:
+      if (a[3] & MAP_ANONYMOUS) break;
+      a[4] = (long)(unsigned int)a[4];
+      return rt_binder_mmap(a);
+    case __NR_close:
+      return rt_binder_close((long)(unsigned int)a[0]);
+#ifdef __NR_close_range
+    case __NR_close_range:
+      return rt_binder_close_range((unsigned int)a[0], (unsigned int)a[1], a[2]);
+#endif
+    case __NR_dup3:
+#ifdef __x86_64__
+    case __NR_dup2:
+#endif
+      a[0] = (long)(unsigned int)a[0];
+      a[1] = (long)(unsigned int)a[1];
+      return rt_binder_dup(nr, a);
+
+    case __NR_openat:
+      if (binder_ctx((const char *)a[1]) >= 0) return rt_binder_open(binder_ctx((const char *)a[1]), a[2]);
+      if (is_lsm_attr((const char *)a[1])) return open_lsm_attr(a[2]);
+      if (in_selinuxfs((const char *)a[1])) {
+        long r = selinuxfs_open(in_selinuxfs((const char *)a[1]), a[2]);
+        if (r != -ENOENT) return r;
+      }
+      MAP(1, b1);
+      break;
+#ifdef __x86_64__
+    case __NR_open:
+      if (binder_ctx((const char *)a[0]) >= 0) return rt_binder_open(binder_ctx((const char *)a[0]), a[1]);
+      if (is_lsm_attr((const char *)a[0])) return open_lsm_attr(a[1]);
+      if (in_selinuxfs((const char *)a[0])) {
+        long r = selinuxfs_open(in_selinuxfs((const char *)a[0]), a[1]);
+        if (r != -ENOENT) return r;
+      }
+      MAP(0, b1);
+      break;
+#endif
+
     case __NR_readlinkat:
       return do_readlink(a[0], (const char *)a[1], (char *)a[2], a[3], b1, b2);
     case __NR_getcwd:
@@ -313,7 +444,7 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       break;
 #endif
 
-    case __NR_openat: case __NR_newfstatat: case __NR_faccessat:
+    case __NR_newfstatat: case __NR_faccessat:
     case __NR_mkdirat: case __NR_unlinkat: case __NR_mknodat: case __NR_fchmodat:
     case __NR_fchownat: case __NR_utimensat: case __NR_inotify_add_watch:
     case __NR_name_to_handle_at:
@@ -347,12 +478,24 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       MAP(2, b2);
       break;
 
-    case __NR_truncate: case __NR_chdir: case __NR_chroot: case __NR_statfs:
+    case __NR_statfs:
+      if (in_selinuxfs((const char *)a[0])) {
+        MAP(0, b1);
+        long r = rt_syscall(nr, a[0], a[1], 0, 0, 0, 0);
+        if (r == 0) {
+          unsigned long magic = SELINUX_MAGIC;  // f_type, the first field
+          mcopy((void *)a[1], &magic, sizeof magic);
+        }
+        return r;
+      }
+      MAP(0, b1);
+      break;
+    case __NR_truncate: case __NR_chdir: case __NR_chroot:
     case __NR_acct: case __NR_getxattr: case __NR_lgetxattr: case __NR_setxattr:
     case __NR_lsetxattr: case __NR_listxattr: case __NR_llistxattr:
     case __NR_removexattr: case __NR_lremovexattr:
 #ifdef __x86_64__
-    case __NR_open: case __NR_creat: case __NR_stat: case __NR_lstat:
+    case __NR_creat: case __NR_stat: case __NR_lstat:
     case __NR_access: case __NR_mkdir: case __NR_rmdir: case __NR_unlink:
     case __NR_chmod: case __NR_chown: case __NR_lchown: case __NR_utime:
     case __NR_utimes: case __NR_mknod: case __NR_uselib:
@@ -389,8 +532,8 @@ RT_NOSSP static void forward_sigsys(int sig, siginfo_t *si, void *uc) {
   if (h == (void *)SIG_DFL) {
     unsigned char dfl[KSA_SIZE] = {0};
     rt_syscall(__NR_rt_sigaction, SIGSYS, (long)dfl, 0, 8, 0, 0);
-    // Blocked until this handler returns, then delivered with the default
-    // action (terminate), as it would have been without us.
+    // Delivered with the default action (terminate), as it would have been
+    // without us.
     rt_syscall(__NR_tgkill, rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0),
                rt_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0), SIGSYS, 0, 0, 0);
     return;
@@ -418,42 +561,121 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
   SET_RET(uc, dispatch(si->si_syscall, a, ucv));
 }
 
+// ---- the filter ------------------------------------------------------------------
+// A small BPF assembler: jumps go to a relative offset or to one of two
+// labels, resolved at the end.
+#define BPF_MAX 192
+#define TO_ALLOW 0x1000  // let the call through
+#define TO_CHECK 0x2000  // trap it, unless it comes from our stub
+struct bpf {
+  struct sock_filter f[BPF_MAX];
+  int jt[BPF_MAX], jf[BPF_MAX];
+  int n;
+};
+static void bpf_op(struct bpf *b, uint16_t code, uint32_t k, int jt, int jf) {
+  if (b->n < BPF_MAX) {
+    b->f[b->n] = (struct sock_filter)BPF_JUMP(code, k, 0, 0);
+    b->jt[b->n] = jt;
+    b->jf[b->n] = jf;
+  }
+  b->n++;
+}
+#define LD(off) bpf_op(b, BPF_LD | BPF_W | BPF_ABS, (off), 0, 0)
+#define RET(v) bpf_op(b, BPF_RET | BPF_K, (v), 0, 0)
+#define JEQ(k, t, f) bpf_op(b, BPF_JMP | BPF_JEQ | BPF_K, (k), (t), (f))
+#define JGE(k, t, f) bpf_op(b, BPF_JMP | BPF_JGE | BPF_K, (k), (t), (f))
+#define JGT(k, t, f) bpf_op(b, BPF_JMP | BPF_JGT | BPF_K, (k), (t), (f))
+#define JSET(k, t, f) bpf_op(b, BPF_JMP | BPF_JSET | BPF_K, (k), (t), (f))
+// The low 32 bits of argument i (int arguments; both arches are little-endian).
+#define ARG_LO(i) (offsetof(struct seccomp_data, args) + 8 * (i))
+
+static int bpf_link(struct bpf *b, int allow, int check) {
+  if (b->n > BPF_MAX) return -1;
+  for (int i = 0; i < b->n; i++) {
+    if (BPF_CLASS(b->f[i].code) != BPF_JMP) continue;
+    int *j[2] = {&b->jt[i], &b->jf[i]};
+    unsigned char *out[2] = {&b->f[i].jt, &b->f[i].jf};
+    for (int k = 0; k < 2; k++) {
+      int to = *j[k] == TO_ALLOW ? allow : *j[k] == TO_CHECK ? check : i + 1 + *j[k];
+      int off = to - (i + 1);
+      if (off < 0 || off > 255) return -1;
+      *out[k] = (unsigned char)off;
+    }
+  }
+  return 0;
+}
+
+// Trap call nr when its argument arg (an fd) is in [lo, hi).
+static void fd_rule(struct bpf *b, int nr, int arg, uint32_t lo, uint32_t hi) {
+  JEQ((uint32_t)nr, 0, 3);
+  LD(ARG_LO(arg));
+  JGE(lo, 0, TO_ALLOW);
+  JGE(hi, TO_ALLOW, TO_CHECK);
+}
+
 int rt_intercept_install(const struct rt_guest *g) {
   memcpy(&G, g, sizeof G);
 
   uintptr_t s = (uintptr_t)rt_stub_start, e = (uintptr_t)rt_stub_end;
-  struct sock_filter f[24 + NTRAPPED];
-  int i = 0;
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, RT_AUDIT_ARCH, 1, 0);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+  static struct bpf bb;
+  struct bpf *b = &bb;
+  b->n = 0;
+  LD(offsetof(struct seccomp_data, arch));
+  JEQ(RT_AUDIT_ARCH, 1, 0);
+  RET(SECCOMP_RET_KILL_PROCESS);
+  LD(offsetof(struct seccomp_data, nr));
 #ifdef __x86_64__
-  // x32 syscalls (nr | 0x40000000) would slip past the list below.
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+  // x32 syscalls (nr | 0x40000000) would slip past the rules below.
+  JGE(0x40000000, 0, 1);
+  RET(SECCOMP_RET_KILL_PROCESS);
 #endif
   // clone(): trap only with CLONE_VFORK (flags are argument 0 on both arches).
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 2);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_VFORK, NTRAPPED + 1, NTRAPPED);
-  for (int k = 0; k < NTRAPPED; k++)
-    f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped[k], (unsigned char)(NTRAPPED - k), 0);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  JEQ(__NR_clone, 0, 2);
+  LD(ARG_LO(0));
+  JSET(CLONE_VFORK, TO_CHECK, TO_ALLOW);
+  if (rt_binder_ctl >= 0) {
+    uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
+    fd_rule(b, __NR_ioctl, 0, lo, hi);
+    fd_rule(b, __NR_mmap, 4, lo, hi);  // fd -1 (anonymous) is above the range
+    fd_rule(b, __NR_close, 0, lo, hi);
+    fd_rule(b, __NR_dup3, 1, lo, hi);
+#ifdef __x86_64__
+    fd_rule(b, __NR_dup2, 1, lo, hi);
+#endif
+#ifdef __NR_close_range
+    // close_range(first, last): trap if it reaches into the range.
+    JEQ(__NR_close_range, 0, 4);
+    LD(ARG_LO(1));
+    JGE(lo, 0, TO_ALLOW);
+    LD(ARG_LO(0));
+    JGE(hi, TO_ALLOW, TO_CHECK);
+#endif
+  }
+  for (int k = 0; k < NTRAPPED; k++) JEQ((uint32_t)trapped[k], TO_CHECK, 0);
+  int allow = b->n;
+  RET(SECCOMP_RET_ALLOW);
   // Calls issued from our stub (the handler re-issuing) pass; all others trap.
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(s >> 32), 0, 3);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer));
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)s, 0, 1);
-  f[i++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, (uint32_t)e, 0, 1);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | RT_TRAP_DATA);
-  f[i++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-  struct sock_fprog prog = {(unsigned short)i, f};
+  int check = b->n;
+  LD(offsetof(struct seccomp_data, instruction_pointer) + 4);
+  JEQ((uint32_t)(s >> 32), 0, 3);
+  LD(offsetof(struct seccomp_data, instruction_pointer));
+  JGE((uint32_t)s, 0, 1);
+  JGT((uint32_t)e, 0, 1);
+  RET(SECCOMP_RET_TRAP | RT_TRAP_DATA);
+  RET(SECCOMP_RET_ALLOW);
+  if (bpf_link(b, allow, check)) {
+    errno = E2BIG;
+    return -1;
+  }
+  struct sock_fprog prog = {(unsigned short)b->n, b->f};
 
+  // SA_NODEFER: a guest signal handler that runs while we are in the handler
+  // (during a blocking binder call, say) may make trapped calls itself; with
+  // SIGSYS blocked, the kernel would kill the process instead.
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_sigaction = on_sigsys;
-  sa.sa_flags = SA_SIGINFO;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   if (sigaction(SIGSYS, &sa, NULL)) return -1;
   sigset_t unblock;
   sigemptyset(&unblock);

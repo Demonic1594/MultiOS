@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -86,6 +87,35 @@ static const char *env_get(const char *name) {
   for (int i = 0; i < nenv; i++)
     if (!strncmp(env[i], name, k) && env[i][k] == '=') return env[i] + k + 1;
   return NULL;
+}
+
+// ---- binder -------------------------------------------------------------------
+// Start the VM's binder broker and give the guest its end of the control
+// socket, at the top of the runtime's fd range, inherited by every guest
+// process (not close-on-exec). The range sits below the soft RLIMIT_NOFILE,
+// raised to 2048 if it is lower (and the hard limit allows).
+static void setup_binder(int verbose) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl)) return;
+  if (rl.rlim_cur < 2048 && rl.rlim_max > rl.rlim_cur) {
+    rl.rlim_cur = rl.rlim_max < 2048 ? rl.rlim_max : 2048;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    getrlimit(RLIMIT_NOFILE, &rl);
+  }
+  if (rl.rlim_cur < 2 * RT_FD_SPAN) {
+    fprintf(stderr, "mos-run: no binder: RLIMIT_NOFILE is %lu\n", (unsigned long)rl.rlim_cur);
+    return;
+  }
+  rt_fd_base = rl.rlim_cur >= 2048 ? 1536 : (int)rl.rlim_cur - RT_FD_SPAN;
+  int ctl = rt_binderd_start();
+  int want = rt_fd_base + RT_FD_SPAN - 1;
+  if (ctl < 0 || dup2(ctl, want) != want) {
+    fprintf(stderr, "mos-run: no binder: cannot start the broker: %s\n", strerror(ctl < 0 ? -ctl : errno));
+    return;
+  }
+  close(ctl);
+  rt_binder_ctl = want;
+  if (verbose) fprintf(stderr, "mos-run: binder broker started, fds %d-%d\n", rt_fd_base, want);
 }
 
 // ---- program lookup -----------------------------------------------------------
@@ -201,6 +231,8 @@ int main(int argc, char **argv) {
     die("%s resolves outside the guest root (%s)", exe, real);
   snprintf(g.exe_host, sizeof g.exe_host, "%s", real);
   snprintf(g.exe_guest, sizeof g.exe_guest, "%s", real + root_len);
+
+  setup_binder(verbose);
 
   // Before anything of the guest's is mapped: what the runtime keeps across
   // guest execs, and the host's auxv the guest's is built from.

@@ -290,6 +290,7 @@ __attribute__((noreturn)) RT_NOSSP static void exec_commit(void *arg) {
     }
   }
   rt_reset_guest_sigsys();
+  rt_binder_reset();  // its fds are close-on-exec, its mappings are gone
   stack_t ss;
   rt_memset(&ss, 0, sizeof ss);
   ss.ss_flags = SS_DISABLE;
