@@ -102,6 +102,8 @@ static const int trapped[] = {
   __NR_getsockname, __NR_getpeername, __NR_accept, __NR_accept4,
   __NR_getrlimit, __NR_setrlimit, __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
   __NR_getdents64, __NR_seccomp,
+  // netd's and bpfloader's maps (bpf.c)
+  __NR_bpf,
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -160,13 +162,20 @@ static const char *const pipe_dev[] = {"/dev/goldfish_pipe", "/dev/qemu_pipe"};
 // aborts if it reads nothing (servicemanager's getcon).
 static const char guest_secontext[] = "u:r:kernel:s0";
 #define SELINUXFS "/sys/fs/selinux"
+// The VM's bpffs, where bpfloader pins the maps and programs (bpf.c).
+#define BPFFS "/sys/fs/bpf"
 // The guest's own parts of /sys (files tools/mkguest.py writes): its
-// selinuxfs; the in-kernel low memory killer's parameters (with those
+// selinuxfs; its bpffs (bpf.c); its cgroup v2 root (init sets the hierarchy
+// up there, as cgroups.json says, and records it for libprocessgroup in
+// /dev/cgroup_info; netd attaches its programs to it); the in-kernel low
+// memory killer's parameters (with those
 // writable, lmkd takes its in-kernel path: it records the framework's
 // targets, as the memory pressure events it would otherwise need, PSI or
 // memcg, are closed to apps); an empty tracefs. See docs/M2b.md.
-static const char *const guest_sys[] = {SELINUXFS, "/sys/module/lowmemorykiller", "/sys/kernel/tracing"};
+static const char *const guest_sys[] = {SELINUXFS, "/sys/module/lowmemorykiller", "/sys/kernel/tracing", BPFFS,
+                                       "/sys/fs/cgroup"};
 #define SELINUX_MAGIC 0xf97cff8cUL
+#define BPF_FS_MAGIC_ 0xcafe4a11UL
 
 static struct rt_guest G;
 volatile long rt_n_trapped, rt_n_foreign;
@@ -293,6 +302,9 @@ RT_NOSSP static const char *in_selinuxfs(const char *p) {
   if (!p || p[0] != '/') return 0;
   p = strip_lead(p);
   return has_prefix(p, SELINUXFS) ? p + sizeof SELINUXFS - 1 : 0;
+}
+RT_NOSSP static int in_bpffs(const char *p) {
+  return p && p[0] == '/' && has_prefix(strip_lead(p), BPFFS);
 }
 
 // Opens in selinuxfs that its files on disk can't serve. `access` is a
@@ -581,7 +593,9 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   sc = self_stat_open(path, flags);
   if (sc != -ENOSYS) return sc;
   if (is_kmsg(path) && (flags & O_ACCMODE) != O_RDONLY) {  // one record per write, as the kernel's
-    flags |= O_APPEND | O_CREAT;
+    // (and never emptied: a character device ignores O_TRUNC, which a shell's
+    // "echo ... > /dev/kmsg" asks for)
+    flags = (flags | O_APPEND | O_CREAT) & ~(long)O_TRUNC;
     mode = 0600;
   }
   const char *m = map_path(path, b, BUFSZ, 1);
@@ -940,6 +954,8 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       return rt_cred_call(nr, a);
     case __NR_seccomp:
       return guest_filter(nr, a);
+    case __NR_bpf:
+      return rt_bpf(a[0], a[1], a[2]);
     // fds in the runtime's range (the filter traps these calls only for them)
     // (and the address space device's and evdev commands on any fd)
     case __NR_ioctl: {
@@ -1150,13 +1166,11 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       break;
 
     case __NR_statfs:
-      if (in_selinuxfs((const char *)a[0])) {
+      if (in_selinuxfs((const char *)a[0]) || in_bpffs((const char *)a[0])) {
+        unsigned long magic = in_bpffs((const char *)a[0]) ? BPF_FS_MAGIC_ : SELINUX_MAGIC;
         MAP(0, b1);
         long r = rt_syscall(nr, a[0], a[1], 0, 0, 0, 0);
-        if (r == 0) {
-          unsigned long magic = SELINUX_MAGIC;  // f_type, the first field
-          mcopy((void *)a[1], &magic, sizeof magic);
-        }
+        if (r == 0) mcopy((void *)a[1], &magic, sizeof magic);  // f_type, the first field
         return r;
       }
       MAP(0, b1);

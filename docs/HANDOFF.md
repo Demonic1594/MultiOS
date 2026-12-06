@@ -143,7 +143,15 @@ Full design: `docs/DESIGN.md`.
   marks, /proc/sys/net) so Google's netd runs unchanged, Starnix-style, not
   a netd stand-in. 2a: `mos-bindertest net` (run by M2b, information only)
   measures what a guest process gets; the phone's answers decide which
-  netlink families need an endpoint of the VM's.
+  netlink families need an endpoint of the VM's. 2b BUILT
+  (`runtime/bpf.c`, `mos-bindertest bpf`: 7 checks in M2b): bpf maps
+  shared by the VM's processes, files in `.mos/bpf/`, pins in the VM's
+  `/sys/fs/bpf`; programs kept, never run. On the full image Google's
+  bpfloader loads everything and netd passes its maps, then stops at the
+  cgroup v2 root: libprocessgroup sets cgroups up only when `getpid() ==
+  1`, so init must be the VM's pid 1 (Next 2). mkguest still installs the
+  bpfloader stand-in (the minimal tree has no netd); the full tree can take
+  the real one.
 - **M4 step 1 (input): DONE** (CI's emulator, run 47668704695; the phone: 40
   touches read by the guest during the hold) (`docs/M4.md`,
   `docs/results/M4.md`): the runtime makes `/dev/input` at boot (EventHub
@@ -219,15 +227,18 @@ Full design: `docs/DESIGN.md`.
 ## Next
 1. M4 (`docs/M4.md`): system_server and the launcher, to a home screen in
    the app's window. Step 1 (input) is done. Step 2, netd: the phone's
-   answers to `mos-bindertest net` (2a), then bpf maps and the real
-   bpfloader (2b), netlink and NFLOG (2c), iptables, marks and
-   /proc/sys/net (2d) (docs/M4.md). Then the rest of the boot, and the full framework in the test
+   answers to `mos-bindertest net` (2a); bpf maps (2b) built, next init as
+   pid 1 (Next 2) for netd's cgroup; netlink and NFLOG (2c), iptables,
+   marks and /proc/sys/net (2d) (docs/M4.md). Then the rest of the boot, and the full framework in the test
    app (options A to C in docs/M4.md). A zero-copy display path (B or C in
    `docs/M3.md`, "Step 4: Choices") when frame cost matters.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
-   `onrestart restart zygote` leaves zygote "stopping". Gaps list:
-   `docs/M2b.md`.
+   `onrestart restart zygote` leaves zygote "stopping"; and
+   libprocessgroup's `CgroupSetup` runs only when `getpid() == 1`, so
+   init never writes `/dev/cgroup_info/cgroup.rc` and netd can't find the
+   cgroup v2 root (M4 step 2b). `/sys/fs/cgroup` is already the guest's.
+   Gaps list: `docs/M2b.md`.
 The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
 milestone's test script from inside an app; add new ones to its asset list.
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home

@@ -111,8 +111,8 @@ static int wipe_one(const char *path, const struct stat *st, int type, struct FT
 
 // A boot: what lives in the kernel's memory starts empty. The guest's /dev (a
 // tmpfs on a device: init creates the property area and its sockets afresh,
-// with O_EXCL), the kernel tunables the guest set, the kernel log and the
-// process table. Host code, after
+// with O_EXCL), the kernel tunables the guest set, the kernel log, the bpf
+// objects and the process table. Host code, after
 // rt_vm_setup.
 int rt_vm_boot(const char *root) {
   char p[RT_ROOT_MAX + 64];
@@ -121,6 +121,21 @@ int rt_vm_boot(const char *root) {
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
   snprintf(p, sizeof p, "%s/.mos/sysctl", root);
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  // The VM's bpf objects and its bpffs (bpf.c): the kernel's memory.
+  snprintf(p, sizeof p, "%s/.mos/bpf", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  snprintf(p, sizeof p, "%s/sys/fs/bpf", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  snprintf(p, sizeof p, "%s/sys", root);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/sys/fs", root);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/sys/fs/bpf", root);
+  mkdir(p, 01777);
+  // Its cgroup v2 hierarchy, which init sets up (intercept.c).
+  snprintf(p, sizeof p, "%s/sys/fs/cgroup", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/.mos/kmsg", root);
   int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd >= 0) close(fd);

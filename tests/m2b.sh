@@ -9,8 +9,9 @@
 # through it, and the guest's EGL reaches the host's renderer service; and
 # the goldfish address space device, as the gralloc uses it; and the VM's
 # touchscreen (docs/M4.md), as the guest's getevent sees it, and a tap sent
-# to it with mos-run -I; and (information only) what netd needs from the
-# kernel, as a guest process gets it now.
+# to it with mos-run -I; the VM's bpf maps (pinned, shared between its
+# processes) and programs; and (information only) what netd needs from the
+# kernel, as a guest process gets it.
 # Before that, the kernel behaviour init and zygote rely on,
 # as the runtime emulates it for the guest: capabilities, file owners, the
 # signal mask, unix socket names and peer credentials, mounts, kernel
@@ -233,8 +234,19 @@ check "a tap reaches the guest (mos-run -I, getevent): down at 360,640" "$got" -
 check "...the touch goes down and up (BTN_TOUCH)" "$(printf '%s\n' "$got" | grep BTN_TOUCH | tr -s ' ' | tr '\n' ' ')" \
   -E 'BTN_TOUCH DOWN .*BTN_TOUCH UP'
 
+echo "== The VM's bpf maps (M4 step 2b) =="
+# bpf(2), which apps may not call, emulated: maps every process of the VM
+# shares, pinned in its /sys/fs/bpf, as bpfloader makes netd's maps and netd
+# and system_server read and write them; programs kept, never run.
+bpf=$(vm /data/local/tmp/mos-bindertest bpf; echo "== exit $?")
+printf '%s\n' "$bpf" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$bpf" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$bpf" | grep -c '^  \[PASS\]')" -lt 7 ] || ! printf '%s\n' "$bpf" | grep -qx '== exit 0'; then
+  fail "the VM's bpf maps (mos-bindertest bpf)" "$bpf"
+fi
+
 if [ -z "${MOS_RENDER:-}" ]; then
-  echo "== What netd needs from the kernel (M4 step 2: measured, not emulated yet) =="
+  echo "== What netd needs from the kernel (M4 step 2), as a guest process gets it =="
   # Android 12's netd exits without bpf maps, its netlink sockets and NFLOG;
   # the framework waits for it. What a guest process gets here, from the host
   # kernel (and, on a phone, the app's SELinux domain), shapes what the

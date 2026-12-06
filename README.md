@@ -33,8 +33,10 @@ SurfaceFlinger and the boot animation, which the app shows in its own window
 touchscreen, and on the phone the guest read the touches made on the boot
 animation in the test app's window. Step 2, netd (which `system_server`
 waits for): the network control plane emulated so Google's netd runs
-unchanged; first, the test measures what netd needs from the kernel as a
-guest process gets it.
+unchanged. The test measures what netd needs from the kernel as a guest
+process gets it, and the VM now has bpf maps: Google's bpfloader loads
+netd's on them and netd gets past them (development machine); next, init
+as the VM's pid 1, for netd's cgroup.
 
 ## Run the tests on your phone (no PC needed)
 

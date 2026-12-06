@@ -124,6 +124,12 @@ long rt_as_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours
 long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range
 void rt_binder_reset(void);  // exec: forget every binder fd
 
+// ---- bpf (bpf.c) --------------------------------------------------------------------
+// bpf(2), which apps may not call, emulated for the VM (docs/M4.md, step 2b):
+// maps every process of the VM shares, files in .mos/bpf/; pins in the VM's
+// /sys/fs/bpf; programs kept, never run.
+long rt_bpf(long cmd, long attr, long size);
+
 // ---- the VM's input devices (input.c: guest side; inputsrv.c: the server) -----
 // The protocol: input_proto.h. The filter traps evdev ioctls on any fd.
 long rt_input_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours

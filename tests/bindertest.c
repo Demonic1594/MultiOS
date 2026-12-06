@@ -19,6 +19,9 @@
 //   mos-bindertest asdev         the goldfish address space device, as Android 12's
 //                                gralloc uses it (block, host pings, a mapping
 //                                another process shares, freeing); same output
+//   mos-bindertest bpf           the VM's bpf maps and programs (docs/M4.md, step 2b),
+//                                as bpfloader, netd and system_server use them; same
+//                                output
 //   mos-bindertest net           what netd needs from the kernel (docs/M4.md, step
 //                                2), as this process gets it: bpf maps, the netlink
 //                                families netd opens, netfilter's socket, socket
@@ -73,6 +76,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/time.h>
+#include <sys/vfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -876,7 +880,208 @@ static int asdev(void) {
   return fails != 0;
 }
 
-// ---- what netd needs from the kernel (measured, not emulated yet) --------------
+// ---- the VM's bpf maps and programs (bpf(2), emulated) -------------------------
+// bpfloader creates netd's maps (hash and array, some per CPU) and pins them
+// in /sys/fs/bpf; netd and system_server open the pins and read and write
+// the maps, each seeing the others' changes; netd attaches the programs
+// bpfloader pinned to the cgroup v2 root.
+static long sys_bpf(int cmd, union bpf_attr *a) { return syscall(__NR_bpf, cmd, a, sizeof *a); }
+static long bpf_err(long r) { return r < 0 ? -errno : r; }
+static long map_new(uint32_t type, uint32_t ks, uint32_t vs, uint32_t n, const char *name) {
+  union bpf_attr a;
+  memset(&a, 0, sizeof a);
+  a.map_type = type;
+  a.key_size = ks;
+  a.value_size = vs;
+  a.max_entries = n;
+  strncpy(a.map_name, name, sizeof a.map_name - 1);
+  return bpf_err(sys_bpf(BPF_MAP_CREATE, &a));
+}
+static long map_op(int cmd, long fd, const void *k, void *v, uint64_t flags) {
+  union bpf_attr a;
+  memset(&a, 0, sizeof a);
+  a.map_fd = (uint32_t)fd;
+  a.key = (uint64_t)(uintptr_t)k;
+  a.value = (uint64_t)(uintptr_t)v;
+  a.flags = flags;
+  return bpf_err(sys_bpf(cmd, &a));
+}
+static long map_next(long fd, const void *k, void *next) {
+  union bpf_attr a;
+  memset(&a, 0, sizeof a);
+  a.map_fd = (uint32_t)fd;
+  a.key = (uint64_t)(uintptr_t)k;
+  a.next_key = (uint64_t)(uintptr_t)next;
+  return bpf_err(sys_bpf(BPF_MAP_GET_NEXT_KEY, &a));
+}
+static long obj_pin(long fd, const char *path) {
+  union bpf_attr a;
+  memset(&a, 0, sizeof a);
+  a.bpf_fd = (uint32_t)fd;
+  a.pathname = (uint64_t)(uintptr_t)path;
+  return bpf_err(sys_bpf(BPF_OBJ_PIN, &a));
+}
+static long obj_get(const char *path) {
+  union bpf_attr a;
+  memset(&a, 0, sizeof a);
+  a.pathname = (uint64_t)(uintptr_t)path;
+  return bpf_err(sys_bpf(BPF_OBJ_GET, &a));
+}
+
+static int bpf_check(void) {
+  char d[512];
+  static const char pin[] = "/sys/fs/bpf/map_mos_test_stats", ppin[] = "/sys/fs/bpf/prog_mos_test_egress";
+  unlink(pin);
+  unlink(ppin);
+
+  // A hash map, as netd's statistics maps: key 8 bytes, value 16, 4 entries.
+  long fd = map_new(BPF_MAP_TYPE_HASH, 8, 16, 4, "mos_test_stats");
+  int cloexec = fd >= 0 && (fcntl((int)fd, F_GETFD) & FD_CLOEXEC);
+  snprintf(d, sizeof d, "BPF_MAP_CREATE %ld%s%s", fd, fd < 0 ? "/" : "", fd < 0 ? strerror((int)-fd) : cloexec ? ", close-on-exec" : ", not close-on-exec");
+  result(fd >= 0 && cloexec, "the VM has bpf maps (a hash map, as bpfloader creates netd's)", d);
+  if (fd < 0) return 1;
+  uint64_t k[6] = {11, 22, 33, 44, 55, 66};
+  uint64_t v[2], got[2] = {0, 0};
+  long up = 0;
+  for (int i = 0; i < 4; i++) {
+    v[0] = k[i] * 100;
+    v[1] = k[i] * 1000;
+    up |= map_op(BPF_MAP_UPDATE_ELEM, fd, &k[i], v, BPF_NOEXIST);
+  }
+  long full = map_op(BPF_MAP_UPDATE_ELEM, fd, &k[4], v, BPF_ANY);
+  long exists = map_op(BPF_MAP_UPDATE_ELEM, fd, &k[1], v, BPF_NOEXIST);
+  long missing = map_op(BPF_MAP_UPDATE_ELEM, fd, &k[5], v, BPF_EXIST);
+  long look = map_op(BPF_MAP_LOOKUP_ELEM, fd, &k[2], got, 0);
+  long nolook = map_op(BPF_MAP_LOOKUP_ELEM, fd, &k[5], got + 0, 0);
+  snprintf(d, sizeof d, "4 updates %ld, a 5th %ld, NOEXIST on one there %ld, EXIST on one not %ld; lookup %ld: %llu %llu; missing %ld",
+           up, full, exists, missing, look, (unsigned long long)got[0], (unsigned long long)got[1], nolook);
+  result(!up && full == -E2BIG && exists == -EEXIST && missing == -ENOENT && !look && got[0] == 3300 && got[1] == 33000 &&
+             nolook == -ENOENT,
+         "...updates and lookups answer as the kernel's (full, exists, missing)", d);
+  long del = map_op(BPF_MAP_DELETE_ELEM, fd, &k[0], NULL, 0);
+  long del2 = map_op(BPF_MAP_DELETE_ELEM, fd, &k[0], NULL, 0);
+  long after = map_op(BPF_MAP_UPDATE_ELEM, fd, &k[4], v, BPF_ANY);
+  uint64_t key, sum = 0;
+  int n = 0;
+  long r = map_next(fd, NULL, &key);
+  while (r == 0 && n < 10) {
+    sum += key;
+    n++;
+    uint64_t cur = key;
+    r = map_next(fd, &cur, &key);
+  }
+  snprintf(d, sizeof d, "delete %ld, again %ld, then an update %ld; GET_NEXT_KEY walks %d keys (sum %llu), ends %ld", del, del2,
+           after, n, (unsigned long long)sum, r);
+  result(!del && del2 == -ENOENT && !after && n == 4 && sum == 22 + 33 + 44 + 55 && r == -ENOENT,
+         "...deleting frees an entry; GET_NEXT_KEY walks every key (netd's map iteration)", d);
+
+  // Pinned, then opened by its path from another process, which writes a
+  // value this one reads (netd and system_server sharing a map).
+  long p = obj_pin(fd, pin);
+  long pe = obj_pin(fd, pin);
+  long other = obj_pin(fd, "/data/local/tmp/mos-not-bpffs");
+  struct statfs sfs;
+  memset(&sfs, 0, sizeof sfs);
+  int sf = statfs("/sys/fs/bpf", &sfs);
+  pid_t pid = fork();
+  if (pid == 0) {
+    long cfd = obj_get(pin);
+    uint64_t ck = 33, cv[2] = {7, 77};
+    _exit(cfd < 0 ? 2 : map_op(BPF_MAP_UPDATE_ELEM, cfd, &ck, cv, BPF_EXIST) ? 3 : 0);
+  }
+  int stc = -1;
+  if (pid > 0) waitpid(pid, &stc, 0);
+  got[0] = got[1] = 0;
+  look = map_op(BPF_MAP_LOOKUP_ELEM, fd, &k[2], got, 0);
+  snprintf(d, sizeof d, "pin %ld, again %ld, outside bpffs %ld; bpffs statfs %d, magic %#lx; the other process exited %d; reads %llu %llu",
+           p, pe, other, sf, (unsigned long)sfs.f_type, WIFEXITED(stc) ? WEXITSTATUS(stc) : -1, (unsigned long long)got[0],
+           (unsigned long long)got[1]);
+  result(!p && pe == -EEXIST && other == -EPERM && !sf && sfs.f_type == 0xcafe4a11 && WIFEXITED(stc) && !WEXITSTATUS(stc) &&
+             !look && got[0] == 7 && got[1] == 77,
+         "...pinned in /sys/fs/bpf; another process opens the pin and its writes are seen", d);
+  struct bpf_map_info mi;
+  memset(&mi, 0, sizeof mi);
+  union bpf_attr ia;
+  memset(&ia, 0, sizeof ia);
+  ia.info.bpf_fd = (uint32_t)fd;
+  ia.info.info_len = sizeof mi;
+  ia.info.info = (uint64_t)(uintptr_t)&mi;
+  long ir = bpf_err(sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &ia));
+  snprintf(d, sizeof d, "%ld: type %u, key %u, value %u, entries %u, name \"%s\", id %u", ir, mi.type, mi.key_size, mi.value_size,
+           mi.max_entries, mi.name, mi.id);
+  result(!ir && mi.type == BPF_MAP_TYPE_HASH && mi.key_size == 8 && mi.value_size == 16 && mi.max_entries == 4 &&
+             !strcmp(mi.name, "mos_test_stats") && mi.id,
+         "...BPF_OBJ_GET_INFO_BY_FD describes it", d);
+  close((int)fd);
+  unlink(pin);
+
+  // An array (netd's configuration map), and a per-CPU array (a value per
+  // possible CPU, as system_server's time-in-state maps).
+  long afd = map_new(BPF_MAP_TYPE_ARRAY, 4, 4, 3, "mos_test_conf");
+  uint32_t i0 = 0, i2 = 2, i3 = 3, val = 0xdead, out = 1;
+  long a0 = map_op(BPF_MAP_LOOKUP_ELEM, afd, &i0, &out, 0);
+  uint32_t first = out;
+  long au = map_op(BPF_MAP_UPDATE_ELEM, afd, &i2, &val, BPF_ANY);
+  long al = map_op(BPF_MAP_LOOKUP_ELEM, afd, &i2, &out, 0);
+  long aout = map_op(BPF_MAP_UPDATE_ELEM, afd, &i3, &val, BPF_ANY);
+  long ad = map_op(BPF_MAP_DELETE_ELEM, afd, &i0, NULL, 0);
+  long cpus = sysconf(_SC_NPROCESSORS_CONF);
+  long pfd = map_new(BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 2, "mos_test_pcpu");
+  uint64_t pv[1024];
+  for (long c = 0; c < cpus && c < 1024; c++) pv[c] = (uint64_t)(c + 1);
+  long pu = map_op(BPF_MAP_UPDATE_ELEM, pfd, &i0, pv, BPF_ANY);
+  memset(pv, 0, sizeof pv);
+  long pl = map_op(BPF_MAP_LOOKUP_ELEM, pfd, &i0, pv, 0);
+  snprintf(d, sizeof d, "array: lookup %ld (%#x), update %ld, read back %ld (%#x), out of range %ld, delete %ld; per CPU (%ld CPUs): %ld %ld, last %llu",
+           a0, first, au, al, out, aout, ad, cpus, pu, pl, cpus > 0 && cpus <= 1024 ? (unsigned long long)pv[cpus - 1] : 0ull);
+  result(afd >= 0 && !a0 && !first && !au && !al && out == 0xdead && aout == -E2BIG && ad == -EINVAL && pfd >= 0 && !pu && !pl &&
+             cpus > 0 && cpus <= 1024 && pv[cpus - 1] == (uint64_t)cpus,
+         "array maps start zeroed; per-CPU values come one per possible CPU", d);
+  if (afd >= 0) close((int)afd);
+  if (pfd >= 0) close((int)pfd);
+
+  // A program (r0 = 1; exit), pinned, opened again and attached to the
+  // cgroup v2 root as netd attaches its own; never run.
+  struct bpf_insn insns[] = {
+      {.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = 0, .imm = 1},
+      {.code = BPF_JMP | BPF_EXIT},
+  };
+  union bpf_attr la;
+  memset(&la, 0, sizeof la);
+  char log[64] = "x";
+  la.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+  la.insn_cnt = 2;
+  la.insns = (uint64_t)(uintptr_t)insns;
+  la.license = (uint64_t)(uintptr_t) "Apache 2.0";
+  la.log_level = 1;
+  la.log_size = sizeof log;
+  la.log_buf = (uint64_t)(uintptr_t)log;
+  la.expected_attach_type = BPF_CGROUP_INET_EGRESS;
+  strncpy(la.prog_name, "mos_egress", sizeof la.prog_name - 1);
+  long prog = bpf_err(sys_bpf(BPF_PROG_LOAD, &la));
+  long pp = prog >= 0 ? obj_pin(prog, ppin) : prog;
+  long again = obj_get(ppin);
+  int cg = open("/", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+  union bpf_attr aa;
+  memset(&aa, 0, sizeof aa);
+  aa.target_fd = (uint32_t)cg;
+  aa.attach_bpf_fd = (uint32_t)again;
+  aa.attach_type = BPF_CGROUP_INET_EGRESS;
+  long at = bpf_err(sys_bpf(BPF_PROG_ATTACH, &aa));
+  aa.attach_bpf_fd = (uint32_t)cg;  // not a program
+  long bad = bpf_err(sys_bpf(BPF_PROG_ATTACH, &aa));
+  snprintf(d, sizeof d, "load %ld (log \"%s\"), pin %ld, open the pin %ld, attach %ld; attach a non-program %ld", prog, log, pp,
+           again, at, bad);
+  result(prog >= 0 && !pp && again >= 0 && !at && bad == -EINVAL,
+         "programs load, pin and attach to the cgroup v2 root (kept, never run)", d);
+  if (cg >= 0) close(cg);
+  if (again >= 0) close((int)again);
+  if (prog >= 0) close((int)prog);
+  unlink(ppin);
+  return fails != 0;
+}
+
+// ---- what netd needs from the kernel, as a guest process gets it ---------------
 // Android 12's netd (system/netd/server: main.cpp, Controllers.cpp,
 // TrafficController.cpp, NetlinkManager.cpp, NFLogListener.cpp) exits if any
 // of these fail: the bpf maps bpfloader pins, attaching its programs to the
@@ -1144,11 +1349,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "egl")) return egl();
   if (argc == 2 && !strcmp(argv[1], "asdev")) return asdev();
   if (argc == 2 && !strcmp(argv[1], "net")) return net();
+  if (argc == 2 && !strcmp(argv[1], "bpf")) return bpf_check();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl | asdev | net\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl | asdev | bpf | net\n", argv[0]);
     return 2;
   }
   load_platform_api();
