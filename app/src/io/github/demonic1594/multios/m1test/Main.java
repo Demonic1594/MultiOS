@@ -30,16 +30,18 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Runs the M1 loader test (tests/m1.sh) from inside an ordinary app.
+ * Runs the milestone tests from inside an ordinary app: M1, the loader
+ * (tests/m1.sh), then M2, binder between guest processes (tests/m2.sh).
  *
  * <p>The only file the app executes is mos-run, shipped as lib/ABI/libmosrun.so
  * and unpacked by Android into the read-only native library dir. The guest
- * tree goes into the app's private files: an app targeting SDK 29+ may map
- * those executable but not execve them, which is all our loader needs.
+ * tree (and mos-bindertest, a guest program) goes into the app's private
+ * files: an app targeting SDK 29+ may map those executable but not execve
+ * them, which is all our loader needs.
  *
- * <p>Output goes to the screen, logcat (tag MultiOS), files/m1-out.txt (read by
- * CI through run-as, with files/m1-done holding the exit status) and
- * Download/m1-app-out.txt.
+ * <p>Output goes to the screen, logcat (tag MultiOS), files/test-out.txt (read
+ * by CI through run-as, with files/test-done holding the exit status: 0 if
+ * every test passed) and Download/multios-app-out.txt.
  */
 public class Main extends Activity {
   private static final String TAG = "MultiOS";
@@ -97,7 +99,7 @@ public class Main extends Activity {
       } finally {
         running = false;
       }
-    }, "m1-test").start();
+    }, "multios-test").start();
   }
 
   private void line(String s) {
@@ -113,10 +115,10 @@ public class Main extends Activity {
 
   private void runTest() throws Exception {
     File files = getFilesDir();
-    File work = new File(files, "m1");
+    File work = new File(files, "work");
     File guest = new File(work, "guest");
-    File script = new File(work, "m1.sh");
-    File done = new File(files, "m1-done");
+    File bindertest = new File(work, "mos-bindertest");
+    File done = new File(files, "test-done");
     done.delete();
 
     PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -135,28 +137,41 @@ public class Main extends Activity {
       if (!guest.mkdirs()) throw new IOException("cannot create " + guest);
       File tgz = new File(work, "guest.tar.gz");
       copyAsset("guest.tar.gz", tgz);
-      copyAsset("m1.sh", script);
+      copyAsset("m1.sh", new File(work, "m1.sh"));
+      copyAsset("m2.sh", new File(work, "m2.sh"));
+      copyAsset("mos-bindertest", bindertest);
       exec("/system/bin/tar", "-xzf", tgz.getPath(), "-C", guest.getPath());
       tgz.delete();
       writeText(stampFile, stamp);
     }
 
-    Process p = new ProcessBuilder("/system/bin/sh", script.getPath(), mosRun, guest.getPath())
-        .directory(work)
-        .redirectErrorStream(true)
-        .start();
-    try (BufferedReader r = new BufferedReader(
-        new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-      for (String s; (s = r.readLine()) != null; ) line(s);
+    int status = 0;
+    String[][] tests = {
+      {"m1.sh", mosRun, guest.getPath()},
+      {"m2.sh", mosRun, guest.getPath(), bindertest.getPath()},
+    };
+    for (String[] t : tests) {
+      String[] cmd = new String[t.length + 1];
+      cmd[0] = "/system/bin/sh";
+      cmd[1] = new File(work, t[0]).getPath();
+      System.arraycopy(t, 1, cmd, 2, t.length - 1);
+      line("");
+      line("#### " + t[0]);
+      Process p = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true).start();
+      try (BufferedReader r = new BufferedReader(
+          new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+        for (String s; (s = r.readLine()) != null; ) line(s);
+      }
+      int st = p.waitFor();
+      line("(" + t[0] + " exit status " + st + ")");
+      if (status == 0) status = st;
     }
-    int status = p.waitFor();
-    line("(exit status " + status + ")");
 
     String all;
     synchronized (output) {
       all = output.toString();
     }
-    writeText(new File(files, "m1-out.txt"), all);
+    writeText(new File(files, "test-out.txt"), all);
     line(saveToDownloads(all));
     writeText(done, Integer.toString(status));
   }
@@ -176,7 +191,7 @@ public class Main extends Activity {
   private String saveToDownloads(String s) {
     try {
       ContentValues v = new ContentValues();
-      v.put(MediaStore.MediaColumns.DISPLAY_NAME, "m1-app-out.txt");
+      v.put(MediaStore.MediaColumns.DISPLAY_NAME, "multios-app-out.txt");
       v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
       v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
       Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
@@ -184,7 +199,7 @@ public class Main extends Activity {
       try (OutputStream o = getContentResolver().openOutputStream(uri)) {
         o.write(s.getBytes(StandardCharsets.UTF_8));
       }
-      return "(a copy is in Download/, named m1-app-out.txt or similar)";
+      return "(a copy is in Download/, named multios-app-out.txt or similar)";
     } catch (Exception e) {
       return "(could not save a copy to Download: " + e + ")";
     }
@@ -197,7 +212,7 @@ public class Main extends Activity {
     }
     Intent send = new Intent(Intent.ACTION_SEND)
         .setType("text/plain")
-        .putExtra(Intent.EXTRA_SUBJECT, "MultiOS M1 app test")
+        .putExtra(Intent.EXTRA_SUBJECT, "MultiOS app test")
         .putExtra(Intent.EXTRA_TEXT, s);
     startActivity(Intent.createChooser(send, "Share the result"));
   }

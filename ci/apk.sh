@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Build the M1 test app (build/multios-m1-test-ARCH.apk) without Gradle:
-# aapt2 link (manifest + assets), javac, d8, zip in classes.dex and the native
-# lib, zipalign, apksigner. Inputs: build/mos-run-android-ARCH and
-# build/guest-ARCH.tar.gz (ci/build.sh, ci/guest.sh), tests/m1.sh, app/.
+# Build the test app (build/multios-test-ARCH.apk) without Gradle: aapt2 link
+# (manifest + assets), javac, d8, zip in classes.dex and the native lib,
+# zipalign, apksigner. Inputs: build/mos-run-android-ARCH,
+# build/mos-bindertest-android-ARCH and build/guest-ARCH.tar.gz (ci/build.sh,
+# ci/guest.sh), tests/m1.sh, tests/m2.sh, app/.
 #
 #   ci/apk.sh arm64|x86_64
 #
@@ -41,11 +42,12 @@ BT=$SDK/build-tools-37.0.0
 JAR=$SDK/android-37.0/android.jar
 
 out=build/app-$arch
-apk=build/multios-m1-test-$arch.apk
+apk=build/multios-test-$arch.apk
 rm -rf "$out"
 mkdir -p "$out/assets" "$out/classes" "$out/dex" "$out/lib/$abi"
 cp "build/guest-$arch.tar.gz" "$out/assets/guest.tar.gz"
-cp tests/m1.sh "$out/assets/m1.sh"
+cp tests/m1.sh tests/m2.sh "$out/assets/"
+cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 
 # CI checkouts are shallow, so prefer the run number there.

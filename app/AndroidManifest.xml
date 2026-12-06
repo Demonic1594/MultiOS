@@ -8,7 +8,7 @@
     <!-- extractNativeLibs: mos-run ships as lib/<abi>/libmosrun.so and must be
          unpacked to the native library dir, the one place an app may execve. -->
     <application
-        android:label="MultiOS M1 test"
+        android:label="MultiOS tests"
         android:allowBackup="false"
         android:extractNativeLibs="true">
         <activity

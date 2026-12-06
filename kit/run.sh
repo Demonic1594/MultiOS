@@ -1,19 +1,29 @@
 #!/bin/sh
-# MultiOS M1 phone kit: runs real Android 12 programs from a guest tree with
-# our userland loader. In Termux:
+# MultiOS phone kit: the milestone tests (M1: real Android 12 programs from a
+# guest tree through our userland loader; M2: binder between guest processes).
+# In Termux:
 #
 #   termux-setup-storage
-#   cd ~ && rm -rf m1 && unzip -o /storage/emulated/0/Download/m1-kit-android-arm64.zip -d m1
-#   sh m1/run.sh
+#   cd ~ && rm -rf mos && unzip -o /storage/emulated/0/Download/multios-kit-android-arm64.zip -d mos
+#   sh mos/run.sh
 #
-# The output is also saved to Download/m1-out.txt for sharing.
+# The output is also saved to Download/multios-out.txt for sharing.
 cd "$(dirname "$0")" || exit 1
 chmod 755 mos-run
 rm -rf guest && mkdir guest && tar -xzf guest-arm64.tar.gz -C guest || exit 1
-out=/storage/emulated/0/Download/m1-out.txt
+tests() {
+  sh m1.sh ./mos-run ./guest
+  m1=$?
+  echo
+  sh m2.sh ./mos-run ./guest ./mos-bindertest
+  m2=$?
+  echo
+  echo "M1 exit status $m1, M2 exit status $m2"
+}
+out=/storage/emulated/0/Download/multios-out.txt
 if [ -d /storage/emulated/0/Download ] && touch "$out" 2>/dev/null; then
-  sh m1.sh ./mos-run ./guest 2>&1 | tee "$out"
+  tests 2>&1 | tee "$out"
   echo "(saved to $out)"
 else
-  sh m1.sh ./mos-run ./guest
+  tests
 fi
