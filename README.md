@@ -17,7 +17,7 @@ phone inside an ordinary app targeting SDK 37. **M2b phase 1 done**
 and on the phone inside an ordinary app targeting SDK 37. **M2b phase 2**:
 on the whole Android 12 image, the boot gets through zygote into
 `system_server`, which then waits for SurfaceFlinger (graphics).
-**M3 graphics, step 1 done** ([plan and notes](docs/M3.md),
+**M3 graphics, step 1 done**, in CI and on the phone ([plan and notes](docs/M3.md),
 [results](docs/results/M3.md)): the VM's goldfish pipe, the channel the
 image's emulator HALs use to reach the emulator. The guest gets its boot
 properties through it, and its EGL reaches the (still missing) renderer.

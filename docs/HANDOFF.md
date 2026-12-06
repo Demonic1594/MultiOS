@@ -110,7 +110,8 @@ Full design: `docs/DESIGN.md`.
     traps delivered to the guest;
   - `tests/m2b.sh`: 32 checks (stack, fd listing, guest seccomp filter,
     hwservicemanager + lshal);
-- **M3 step 1 (the goldfish pipe): DONE on the development machine**
+- **M3 step 1 (the goldfish pipe): DONE**: 35 checks pass on the phone
+  (SCG32, inside the test app, commit 63ec574) and in CI
   (`docs/M3.md`, `docs/results/M3.md`). `open("/dev/goldfish_pipe")` in the
   guest connects to the VM's pipe server `mos-pipesrv` (`runtime/pipesrv.c`,
   started by a boot, listening on `.mos/pipe`), which answers
