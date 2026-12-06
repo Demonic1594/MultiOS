@@ -7,7 +7,9 @@
 # HIDL services, and the VM's goldfish pipe, the emulator HALs' channel to
 # the host (docs/M3.md): init's qemu-props gets the VM's boot properties
 # through it, and the guest's EGL reaches the host's renderer service; and
-# the goldfish address space device, as the gralloc uses it.
+# the goldfish address space device, as the gralloc uses it; and the VM's
+# touchscreen (docs/M4.md), as the guest's getevent sees it, and a tap sent
+# to it with mos-run -I.
 # Before that, the kernel behaviour init and zygote rely on,
 # as the runtime emulates it for the guest: capabilities, file owners, the
 # signal mask, unix socket names and peer credentials, mounts, kernel
@@ -22,7 +24,9 @@
 # boot animation too, and their frames reach the renderer's display. With
 # MOS_DISPLAY_HOLD=SECONDS as well, an app shows that display (.mos/display,
 # as the test app does): it must take frames, and the VM stays up that many
-# seconds more, so a person sees the boot animation in the app's window.
+# seconds more, so a person sees the boot animation in the app's window;
+# touches on that window reach the guest's touchscreen meanwhile, and the
+# test counts the frames the guest read.
 # The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
 # copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
 # Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
@@ -190,6 +194,35 @@ if [ "$(printf '%s\n' "$asdev" | grep -c '^  \[PASS\]')" -lt 4 ] || ! printf '%s
   fail "the goldfish address space device (mos-bindertest asdev)" "$asdev"
 fi
 
+echo "== The VM's input devices (M4) =="
+# A touchscreen over the display, from the VM's input server (a socket in the
+# VM's /dev/input; the runtime answers the evdev ioctls on it): the guest's
+# own getevent lists it, then reads a tap a client sends (mos-run -I).
+dev=$(vm /system/bin/getevent -p)
+check "the VM's touchscreen is in its /dev/input, as the guest's getevent sees it" "$dev" \
+  -F 'name:     "virtio_input_multi_touch_1"'
+check "...a multi-touch screen over the display (720x1280, INPUT_PROP_DIRECT)" \
+  "$(printf '%s\n' "$dev" | grep -E '0035  :|0036  :|INPUT_PROP' | tr -s ' ' | tr '\n' ' ')" \
+  -E '0035 : value 0, min 0, max 719,.*0036 : value 0, min 0, max 1279,.*INPUT_PROP_DIRECT'
+ge="$G/data/local/tmp/m2b-getevent.out"
+opened=$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)
+vm /system/bin/getevent -l -c 12 >"$ge" &
+gp=$!
+i=0
+while [ $i -lt 40 ] && [ "$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)" -le "$opened" ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+tap=$("$RUN" -I "$G" "d 0 360 640" "w 30" "m 0 370 650" "w 30" "u 0" 2>&1; echo "== exit $?")
+i=0
+while [ $i -lt 40 ] && kill -0 $gp 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+kill $gp 2>/dev/null
+wait $gp 2>/dev/null
+got=$(cat "$ge" 2>&1; echo "mos-run -I: $tap")
+check "a tap reaches the guest (mos-run -I, getevent): down at 360,640" "$got" -E 'ABS_MT_POSITION_X +00000168'
+check "...the touch goes down and up (BTN_TOUCH)" "$(printf '%s\n' "$got" | grep BTN_TOUCH | tr -s ' ' | tr '\n' ' ')" \
+  -E 'BTN_TOUCH DOWN .*BTN_TOUCH UP'
+
 if [ -n "${MOS_RENDER:-}" ]; then
   echo "== The VM's display (M3) =="
   # Init starts SurfaceFlinger and the emulator's composer and gralloc, and
@@ -216,9 +249,15 @@ if [ -n "${MOS_RENDER:-}" ]; then
     done
     check "an app's window shows them (.mos/display: the app took a frame)" \
       "$(grep 'mos-render: display' "$G/.mos/render.log" 2>&1)" -F "display: the app took frame 1 "
-    echo "  [INFO] showing the boot animation for ${MOS_DISPLAY_HOLD} s"
+    echo "  [INFO] showing the boot animation for ${MOS_DISPLAY_HOLD} s (touches on it reach the guest)"
+    touches="$G/data/local/tmp/m2b-touches.out"
+    vm /system/bin/getevent -l >"$touches" &
+    tp=$!
     sleep "$MOS_DISPLAY_HOLD"
+    kill $tp 2>/dev/null
+    wait $tp 2>/dev/null
     echo "  [INFO] $(grep 'display: the app took frame' "$G/.mos/render.log" | tail -1 | sed 's/^.*display: //') (logged at 1, 10, 100, 200...)"
+    echo "  [INFO] touches from the app's window the guest read meanwhile: $(grep -c 'BTN_TOUCH *DOWN' "$touches") (frames: $(grep -c SYN_REPORT "$touches"))"
   fi
 fi
 

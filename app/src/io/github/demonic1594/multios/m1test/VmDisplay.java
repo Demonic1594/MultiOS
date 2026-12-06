@@ -9,9 +9,11 @@ import android.graphics.RectF;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -22,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 
 /**
  * A VM's display in the app's window (docs/M3.md, step 4). The VM's renderer
@@ -31,11 +34,16 @@ import java.nio.channels.FileChannel;
  * copies each frame into a bitmap, hands the slot back and draws the bitmap,
  * scaled to fit. It connects again whenever the VM (re)starts, until
  * {@link #stop()}; the last frame stays on screen.
+ *
+ * <p>Touches on the frame go to the VM's touchscreen (docs/M4.md, step 1):
+ * pointer actions in display pixels, as lines of text on the VM's input
+ * socket, .mos/input/ctl (the protocol: runtime/input_proto.h).
  */
 final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   // runtime/display_proto.h
   private static final int MAGIC = 0x44534f4d, VERSION = 1, FRAME = 1, RELEASE = 2;
   private static final int HELLO_BYTES = 32, MSG_BYTES = 16;
+  private static final int POINTERS = 10;  // runtime/input_proto.h
 
   private final Object drawLock = new Object();
   private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -43,6 +51,12 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   private volatile LocalSocket socket;
   private volatile boolean surfaceReady;
   private Bitmap last;  // drawLock
+  private final RectF shown = new RectF();  // where last is drawn (drawLock)
+  private final Object inputLock = new Object();
+  private volatile String inputPath;
+  private LocalSocket input;  // inputLock
+  private OutputStream inputOut;  // inputLock
+  private volatile long touches;
   private volatile long frames, firstAt, lastAt;
   private volatile String status = "not connected";
 
@@ -55,6 +69,8 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   synchronized void start(String path) {
     stop();
     frames = 0;
+    touches = 0;
+    inputPath = new File(new File(path).getParentFile(), "input/ctl").getPath();
     status = "waiting for " + path;
     Thread t = new Thread(() -> run(path), "vm-display");
     thread = t;
@@ -62,6 +78,8 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   }
 
   synchronized void stop() {
+    inputPath = null;
+    closeInput();
     Thread t = thread;
     thread = null;
     if (t == null) return;
@@ -82,6 +100,11 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
 
   long frames() {
     return frames;
+  }
+
+  /** Touches (first fingers down) sent to the VM's touchscreen. */
+  long touches() {
+    return touches;
   }
 
   /** Frames drawn a second, from the first to the last. */
@@ -197,10 +220,90 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
         float sc = Math.min(c.getWidth() / (float) last.getWidth(), c.getHeight() / (float) last.getHeight());
         float dw = last.getWidth() * sc, dh = last.getHeight() * sc;
         float x = (c.getWidth() - dw) / 2, y = (c.getHeight() - dh) / 2;
-        c.drawBitmap(last, null, new RectF(x, y, x + dw, y + dh), paint);
+        shown.set(x, y, x + dw, y + dh);
+        c.drawBitmap(last, null, shown, paint);
       } finally {
         holder.unlockCanvasAndPost(c);
       }
+    }
+  }
+
+  // ---- touch ------------------------------------------------------------------
+  @Override
+  public boolean onTouchEvent(MotionEvent e) {
+    if (inputPath == null) return false;
+    StringBuilder sb = new StringBuilder();
+    int action = e.getActionMasked();
+    switch (action) {
+      case MotionEvent.ACTION_DOWN:
+      case MotionEvent.ACTION_POINTER_DOWN:
+        pointer(sb, 'd', e, e.getActionIndex());
+        break;
+      case MotionEvent.ACTION_MOVE:
+        for (int i = 0; i < e.getPointerCount(); i++) pointer(sb, 'm', e, i);
+        break;
+      case MotionEvent.ACTION_UP:
+      case MotionEvent.ACTION_POINTER_UP: {
+        int id = e.getPointerId(e.getActionIndex());
+        if (id < POINTERS) sb.append("u ").append(id).append('\n');
+        break;
+      }
+      case MotionEvent.ACTION_CANCEL:
+        sb.append("c\n");
+        break;
+      default:
+        return true;
+    }
+    if (sb.length() > 0 && send(sb.toString()) && action == MotionEvent.ACTION_DOWN) touches++;
+    return true;
+  }
+
+  // "op id x y", with the view's point in display pixels (the server clamps
+  // points off the frame to its edge).
+  private void pointer(StringBuilder sb, char op, MotionEvent e, int i) {
+    int id = e.getPointerId(i);
+    if (id >= POINTERS) return;
+    int x, y;
+    synchronized (drawLock) {
+      if (last == null || shown.isEmpty()) return;
+      x = (int) ((e.getX(i) - shown.left) * last.getWidth() / shown.width());
+      y = (int) ((e.getY(i) - shown.top) * last.getHeight() / shown.height());
+    }
+    sb.append(op).append(' ').append(id).append(' ').append(x).append(' ').append(y).append('\n');
+  }
+
+  // A few bytes to a local socket whose server always reads: fine on the UI
+  // thread. Connects on first use and after the VM restarts.
+  private boolean send(String lines) {
+    String path = inputPath;
+    if (path == null) return false;
+    synchronized (inputLock) {
+      try {
+        if (input == null) {
+          LocalSocket s = new LocalSocket();
+          s.connect(new LocalSocketAddress(path, LocalSocketAddress.Namespace.FILESYSTEM));
+          input = s;
+          inputOut = s.getOutputStream();
+        }
+        inputOut.write(lines.getBytes(StandardCharsets.US_ASCII));
+        return true;
+      } catch (IOException ex) {
+        closeInput();
+        return false;
+      }
+    }
+  }
+
+  private void closeInput() {
+    synchronized (inputLock) {
+      if (input != null) {
+        try {
+          input.close();
+        } catch (IOException ignored) {
+        }
+      }
+      input = null;
+      inputOut = null;
     }
   }
 

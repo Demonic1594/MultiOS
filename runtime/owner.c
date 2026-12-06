@@ -126,6 +126,10 @@ int rt_vm_boot(const char *root) {
   if (fd >= 0) close(fd);
   snprintf(p, sizeof p, "%s/dev/socket", root);
   mkdir(p, 0755);
+  // The input devices' directory, as the kernel's devtmpfs has it: the
+  // framework's EventHub watches it and stops without it (docs/M4.md).
+  snprintf(p, sizeof p, "%s/dev/input", root);
+  mkdir(p, 0755);
   memset(V->cred, 0, sizeof V->cred);
   return 0;
 }

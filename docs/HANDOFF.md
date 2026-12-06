@@ -138,6 +138,19 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
+- **M4 step 1 (input): BUILT, CI and the phone to confirm** (`docs/M4.md`,
+  `docs/results/M4.md`): the runtime makes `/dev/input` at boot (EventHub
+  aborts without it); the VM's input server (`runtime/inputsrv.c`, started
+  by `mos-run -b`) binds a touchscreen, `virtio_input_multi_touch_1`, as a
+  unix socket at `/dev/input/event0` with its description in
+  `.mos/input/event0`; a guest open of it connects (intercept.c), the filter
+  traps `'E'` ioctls in a VM and `runtime/input.c` answers them from the
+  description. Clients send `d`/`m`/`u`/`c` lines on `.mos/input/ctl`
+  (`runtime/input_proto.h`; `mos-run -I ROOT LINE...`); the test app's
+  `VmDisplay` sends its touches. M2b: getevent lists the device and reads a
+  tap; with the display hold, touches on the app's window are counted (CI
+  taps it). Full image: EventHub and InputReader add it as a touchscreen;
+  system_server then stops at netd (step 2).
 - **M3 step 4 (the app window): DONE, and with it M3** (CI's emulator, run
   47662259274, and the phone: the boot animation in the app's window, first
   frame 2.6 to 2.9 s after boot; `docs/results/m3-app-window-phone.jpg`)
@@ -197,12 +210,12 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M4 (`docs/DESIGN.md`): system_server and the launcher, to a home
-   screen in the app's window. First `/dev/input` for system_server
-   (EventHub; touch from the app), then the boot past it; the test app
-   needs the full image's framework, not the minimal tree. A zero-copy
-   display path (B or C in `docs/M3.md`, "Step 4: Choices") when frame
-   cost matters.
+1. M4 (`docs/M4.md`): system_server and the launcher, to a home screen in
+   the app's window. Step 1 (input) is built: confirm CI and the phone.
+   Then step 2, netd (system_server waits for it: prior art first, plan in
+   docs/M4.md), the rest of the boot, and the full framework in the test
+   app (options A to C in docs/M4.md). A zero-copy display path (B or C in
+   `docs/M3.md`, "Step 4: Choices") when frame cost matters.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:

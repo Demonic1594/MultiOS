@@ -38,6 +38,7 @@
 static void usage(void) {
   fprintf(stderr,
           "usage: mos-run -r GUEST_ROOT [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
+          "       mos-run -I GUEST_ROOT LINE...   (the VM's touchscreen: d ID X Y, m ID X Y, u ID, c; w MS waits)\n"
           "  -r ROOT   guest root directory (default: $MOS_GUEST_ROOT)\n"
           "  -b        boot: PROGRAM is the VM's init (fresh /dev and process table)\n"
           "  -g PROG   with -b: the VM's renderer (a host program: mos-render)\n"
@@ -173,6 +174,16 @@ static void setup_pipe(int verbose) {
   pipe_life = rt_pipesrv_start(dir);
   if (pipe_life < 0) fprintf(stderr, "mos-run: no goldfish pipe: %s\n", strerror(-pipe_life));
   else if (verbose) fprintf(stderr, "mos-run: pipe server listening in %s\n", dir);
+}
+
+// A boot starts the VM's input server too (inputsrv.c: its touchscreen at
+// /dev/input/event0), the same way.
+static int input_life = -1;
+
+static void setup_input(int verbose) {
+  input_life = rt_inputsrv_start(root);
+  if (input_life < 0) fprintf(stderr, "mos-run: no input devices: %s\n", strerror(-input_life));
+  else if (verbose) fprintf(stderr, "mos-run: input server serving %s/dev/input\n", root);
 }
 
 // A boot with -g also starts the VM's renderer (render/mos_render.cpp), a
@@ -315,6 +326,7 @@ static void start_vm(int boot) {
   for (size_t k = 0; k < sizeof stop_sigs / sizeof *stop_sigs; k++) signal(stop_sigs[k], SIG_DFL);
   if (pipe_life >= 0) close(pipe_life);
   if (render_life >= 0) close(render_life);
+  if (input_life >= 0) close(input_life);
   prctl(PR_SET_CHILD_SUBREAPER, boot, 0, 0, 0);
   prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);  // the keeper killed: the VM goes too
   if (getppid() != keeper) _exit(127);
@@ -352,6 +364,7 @@ int main(int argc, char **argv) {
   int verbose = 0, boot = 0, attach = 0, i = 1;
   char *extra_env[64];
   int nextra = 0;
+  if (argc >= 3 && !strcmp(argv[1], "-I")) return rt_input_client(argv[2], argc - 3, argv + 3);
   for (; i < argc && argv[i][0] == '-'; i++) {
     const char *o = argv[i];
     if (!strcmp(o, "--")) { i++; break; }
@@ -445,6 +458,7 @@ int main(int argc, char **argv) {
   setup_binder(verbose, boot ? VM_BOOT : attach ? VM_ATTACH : VM_OWN);
   if (boot && !vm && renderer) setup_render(renderer, verbose);
   if (boot && !vm) setup_pipe(verbose);
+  if (boot && !vm) setup_input(verbose);
   start_vm(boot);
 
   // Before anything of the guest's is mapped: what the runtime keeps across

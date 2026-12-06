@@ -27,6 +27,11 @@ phone's GPU (Adreno 830) and the guest's GLES draws through it. **Step 4
 done, and with it M3**: on the phone the test app's guest boots to
 SurfaceFlinger and the boot animation, which the app shows in its own window
 ([screenshot](docs/results/m3-app-window-phone.jpg)).
+**M4 (the home screen), step 1 built** ([plan](docs/M4.md),
+[results](docs/results/M4.md)): the VM has a touchscreen; the guest's
+`getevent` reads taps, the full image's framework adds it as its
+touchscreen, and the test app's window sends its touches to it (CI and the
+phone to confirm). Next: netd, which `system_server` waits for.
 
 ## Run the tests on your phone (no PC needed)
 

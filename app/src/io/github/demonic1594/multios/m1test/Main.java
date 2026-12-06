@@ -205,6 +205,7 @@ public class Main extends Activity {
           if (st == 0) st = 1;
         }
         display.saveLast(new File(files, "display.png"));
+        line("  [INFO] touches the app's window sent to the VM's touchscreen: " + display.touches());
       }
       line("(" + t[0] + " exit status " + st + ")");
       if (status == 0) status = st;

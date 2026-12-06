@@ -7,7 +7,8 @@
 # the emulator's own GLES, as it runs on a phone's GPU) and shows the VM's
 # display in its window: a screenshot of it, while the guest's boot animation
 # plays, goes to build/emulator-app-window.png, and the last frame the window
-# drew to build/emulator-app-display.png.
+# drew to build/emulator-app-display.png. A tap and a swipe on the window
+# then go to the guest's touchscreen (docs/M4.md): the guest must read them.
 set -euo pipefail
 adb shell getprop ro.build.version.sdk
 adb push build/probe-android-x86_64 /data/local/tmp/probe
@@ -44,12 +45,20 @@ for _ in $(seq 1 300); do
       grep -q 'display: the app took frame 10 '; then
     sleep 3
     adb exec-out screencap -p >build/emulator-app-window.png && shot=1
+    # The display view fills the screen's upper half, under the buttons.
+    size=$(adb shell wm size | tr -d '\r' | sed -n 's/.*: *\([0-9]*\)x\([0-9]*\)$/\1 \2/p' | tail -1)
+    w=${size% *} h=${size#* }
+    adb shell input tap $((w / 2)) $((h * 2 / 5)) || true
+    adb shell input swipe $((w * 2 / 5)) $((h / 3)) $((w * 3 / 5)) $((h / 2)) 300 || true
   fi
   sleep 2
 done
 adb exec-out run-as "$pkg" cat files/display.png >build/emulator-app-display.png 2>/dev/null || true
 adb shell run-as "$pkg" cat files/test-out.txt 2>/dev/null | tr -d '\r' | tee build/emulator-app-output.txt || true
-if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ]; then
+touch_ok=1
+grep -qE 'touches from the app.s window the guest read meanwhile: [1-9]' build/emulator-app-output.txt || touch_ok=0
+if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ] || [ "$touch_ok" != 1 ]; then
+  [ "$touch_ok" = 1 ] || echo "the guest read no touch from the app's window"
   echo "app test failed (exit status '${status:-none}'); logcat:"
   adb logcat -d -s MultiOS:V AndroidRuntime:E | tail -80
   echo "the renderer's log:"

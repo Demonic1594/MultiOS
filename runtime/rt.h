@@ -124,6 +124,12 @@ long rt_as_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours
 long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range
 void rt_binder_reset(void);  // exec: forget every binder fd
 
+// ---- the VM's input devices (input.c: guest side; inputsrv.c: the server) -----
+// The protocol: input_proto.h. The filter traps evdev ioctls on any fd.
+long rt_input_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours
+int rt_inputsrv_start(const char *root);  // host code; returns the life line or -errno
+int rt_input_client(const char *root, int argc, char **argv);  // mos-run -I
+
 // ---- loader (loader.c) --------------------------------------------------------
 struct rt_image {
   uintptr_t base;      // load bias (0 for ET_EXEC)

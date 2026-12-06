@@ -560,6 +560,8 @@ RT_NOSSP static long getdents_call(long a[6], char *b) {
 }
 
 RT_NOSSP static long pipe_open(long flags, char *b);
+RT_NOSSP static int is_input_path(const char *p);
+RT_NOSSP static long input_open(const char *m, long flags, char *b);
 
 // open/openat/creat: the emulated files first, then the mapped path. A
 // non-root guest process owns what it creates (owner.c).
@@ -587,6 +589,7 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   int will = (flags & O_CREAT) && rt_own_will_create(dirfd, m);
   long r = rt_syscall(__NR_openat, dirfd, (long)m, flags, mode, 0, 0);
   if (r >= 0 && will) rt_own_created(r, 0);
+  if (r == -ENXIO && is_input_path(path)) return input_open(m, flags, b);
   return r;
 }
 
@@ -703,6 +706,30 @@ RT_NOSSP static long pipe_open(long flags, char *b) {
   if (r < 0) {
     rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
     return r == -ECONNREFUSED ? -ENOENT : r;  // -ENOENT also when nothing listens there
+  }
+  return s;
+}
+
+// An input device of the VM (input.c, inputsrv.c): a socket file in its
+// /dev/input, which a plain open can't open (ENXIO). Opened: a connection to
+// it, as the device's server expects. m is the mapped path.
+RT_NOSSP static int is_input_path(const char *p) {
+  return p && p[0] == '/' && rt_root_fd >= 0 && has_prefix(strip_lead(p), "/dev/input");
+}
+RT_NOSSP static long input_open(const char *m, long flags, char *b) {
+  (void)b;  // m is in it
+  struct sockaddr_un sa, *su = &sa;
+  size_t n = slen(m);
+  if (n >= sizeof su->sun_path) return -ENXIO;
+  long s = rt_syscall(__NR_socket, AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0, 0, 0, 0);
+  if (s < 0) return s;
+  su->sun_family = AF_UNIX;
+  mcopy(su->sun_path, m, n + 1);
+  long r = rt_syscall(__NR_connect, s, (long)su, sizeof *su, 0, 0, 0);
+  if (r == 0 && (flags & O_NONBLOCK)) r = rt_syscall(__NR_fcntl, s, F_SETFL, O_NONBLOCK, 0, 0, 0);
+  if (r < 0) {
+    rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
+    return r == -ECONNREFUSED || r == -ENOENT ? -ENODEV : r;  // its server is gone
   }
   return s;
 }
@@ -914,9 +941,11 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_seccomp:
       return guest_filter(nr, a);
     // fds in the runtime's range (the filter traps these calls only for them)
-    // (and the address space device's commands on any fd)
+    // (and the address space device's and evdev commands on any fd)
     case __NR_ioctl: {
       long r = rt_as_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
+      if (r != -ENOSYS) return r;
+      r = rt_input_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
       if (r != -ENOSYS) return r;
       return rt_binder_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
     }
@@ -1247,6 +1276,7 @@ static void bpf_op(struct bpf *b, uint16_t code, uint32_t k, int jt, int jf) {
 #define JGE(k, t, f) bpf_op(b, BPF_JMP | BPF_JGE | BPF_K, (k), (t), (f))
 #define JGT(k, t, f) bpf_op(b, BPF_JMP | BPF_JGT | BPF_K, (k), (t), (f))
 #define JSET(k, t, f) bpf_op(b, BPF_JMP | BPF_JSET | BPF_K, (k), (t), (f))
+#define AND(k) bpf_op(b, BPF_ALU | BPF_AND | BPF_K, (k), 0, 0)
 // The low 32 bits of argument i (int arguments; both arches are little-endian).
 #define ARG_LO(i) (offsetof(struct seccomp_data, args) + 8 * (i))
 
@@ -1314,19 +1344,25 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(2));
   JEQ(SO_PEERCRED, TO_CHECK, 0);
   JEQ(SO_PEERSEC, TO_CHECK, TO_ALLOW);
-  // ioctl(): on the runtime's fds (binder), and with the goldfish address
-  // space's commands on any fd (its fds are memfds of the guest's: asdev.c).
+  // ioctl(): on the runtime's fds (binder), and in a VM with the goldfish
+  // address space's commands on any fd (its fds are memfds of the guest's:
+  // asdev.c) and the evdev ones, type 'E' (the VM's input devices are
+  // sockets: input.c).
   if (rt_binder_ctl >= 0 || rt_root_fd >= 0) {
     int fds = rt_binder_ctl >= 0, cmds = rt_root_fd >= 0 ? RT_AS_NCMDS : 0;
     uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
-    JEQ(__NR_ioctl, 0, (fds ? 3 : 0) + 1 + (cmds ? cmds : 1));
+    JEQ(__NR_ioctl, 0, (fds ? 3 : 0) + 1 + (cmds ? cmds + 2 : 1));
     if (fds) {
       LD(ARG_LO(0));
       JGE(lo, 0, 1);         // below the range: on to the command
       JGE(hi, 0, TO_CHECK);  // in it: trap
     }
     LD(ARG_LO(1));
-    for (int k = 0; k < cmds; k++) JEQ(rt_as_cmds[k], TO_CHECK, k == cmds - 1 ? TO_ALLOW : 0);
+    for (int k = 0; k < cmds; k++) JEQ(rt_as_cmds[k], TO_CHECK, 0);
+    if (cmds) {
+      AND(0xff00);
+      JEQ('E' << 8, TO_CHECK, TO_ALLOW);
+    }
     if (!cmds) RET(SECCOMP_RET_ALLOW);
   }
   if (rt_binder_ctl >= 0) {
