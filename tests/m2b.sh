@@ -1,0 +1,312 @@
+#!/bin/sh
+# MultiOS milestone 2b check: the guest's own init boots in the runtime. Run
+# as the VM's init (mos-run -b), Android 12's init (second stage) builds the
+# property area, serves properties and starts its core services,
+# servicemanager and hwservicemanager among them; processes that join the VM
+# (mos-run -a, like `adb shell`) see its properties, its servicemanager and
+# HIDL services, and the VM's goldfish pipe, the emulator HALs' channel to
+# the host (docs/M3.md): init's qemu-props gets the VM's boot properties
+# through it, and the guest's EGL reaches the host's renderer service; and
+# the goldfish address space device, as the gralloc uses it; and the VM's
+# touchscreen (docs/M4.md), as the guest's getevent sees it, and a tap sent
+# to it with mos-run -I; the VM's bpf maps (pinned, shared between its
+# processes) and programs; and (information only) what netd needs from the
+# kernel, as a guest process gets it.
+# Before that, the kernel behaviour init and zygote rely on,
+# as the runtime emulates it for the guest: capabilities, file owners, the
+# signal mask, unix socket names and peer credentials, mounts, kernel
+# tunables, file labels, the main thread's stack, the fds a process sees,
+# seccomp filters of its own (mos-bindertest kernel).
+#
+#   [MOS_RENDER=mos-render] sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
+#
+# With MOS_RENDER (a host program: render/mos_render.cpp) the VM boots with
+# its renderer (mos-run -g), and the guest's EGL must come up on it and draw
+# (a pbuffer cleared and read back); then SurfaceFlinger must start on it, the
+# boot animation too, and their frames reach the renderer's display. With
+# MOS_DISPLAY_HOLD=SECONDS as well, an app shows that display (.mos/display,
+# as the test app does): it must take frames, and the VM stays up that many
+# seconds more, so a person sees the boot animation in the app's window;
+# touches on that window reach the guest's touchscreen meanwhile, and the
+# test counts the frames the guest read.
+# The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
+# copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
+# Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
+# and exits non-zero on failure.
+set -u
+if [ $# -ne 3 ]; then
+  echo "usage: $0 MOS_RUN GUEST_ROOT MOS_BINDERTEST" >&2
+  exit 2
+fi
+RUN=$1
+G=$(cd "$2" && pwd -P) || exit 2
+BT=$3
+fails=0
+
+pass() { echo "  [PASS] $1"; }
+fail() {
+  echo "  [FAIL] $1"
+  printf '%s\n' "$2" | head -30 | sed 's/^/         | /'
+  fails=$((fails + 1))
+}
+guest() { "$RUN" -r "$G" "$@" 2>&1; }  # a VM of its own
+vm() { "$RUN" -a -r "$G" "$@" 2>&1; }  # a process in the booted VM
+# ...in the background, its output in a file; $! is then mos-run's own pid,
+# so killing it stops the guest process (mos-run kills its children). Not
+# "vm ... &": that backgrounds a subshell, and Android's mksh puts off a
+# SIGTERM to a subshell until its child exits, so kill and wait would hang.
+vm_bg() {
+  vm_out=$1
+  shift
+  "$RUN" -a -r "$G" "$@" >"$vm_out" 2>&1 &
+}
+check() {  # (not "out": that is mos-run's output file, named at the end)
+  name=$1 got=$2
+  shift 2
+  if printf '%s\n' "$got" | grep -q "$@"; then pass "$name"; else fail "$name" "$got"; fi
+}
+same() {
+  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "got: $2
+want: $3"; fi
+}
+# Processes of a VM running in this tree (they all carry mos-run's arguments).
+vm_procs() {
+  for f in /proc/[0-9]*/cmdline; do
+    { tr '\0' ' ' <"$f"; } 2>/dev/null | grep -qF -- "-r $G " && echo "${f#/proc/}"  # may have exited
+  done | sed 's|/cmdline||'
+}
+now_ms() {  # from /proc/uptime ("12345.67 ..."); apps may not read it
+  if [ -r /proc/uptime ] && read -r up _ 2>/dev/null </proc/uptime; then
+    echo $((${up%.*} * 1000 + $(echo "${up#*.}" | sed 's/^0*//;s/^$/0/') * 10))
+    return
+  fi
+  t=$(date +%s%N 2>/dev/null)
+  case $t in *[!0-9]* | '') t=$(date +%s)000000000 ;; esac  # no %N: whole seconds
+  t=${t%??????}             # milliseconds since 1970
+  t=${t#"${t%?????????}"}   # the last 9 digits: mksh's arithmetic is 32-bit
+  echo "$t" | sed 's/^0*//;s/^$/0/'
+}
+
+echo "== Host =="
+echo "  $(uname -m), kernel $(uname -r)"
+if command -v getprop >/dev/null 2>&1; then
+  echo "  Android SDK $(getprop ro.build.version.sdk), model $(getprop ro.product.model)"
+fi
+echo "  SELinux context $(cat /proc/self/attr/current 2>/dev/null | tr -d '\0' || echo '(none)')"
+echo "  guest root $G"
+
+echo "== Setup =="
+mkdir -p "$G/data/local/tmp"
+cp "$BT" "$G/data/local/tmp/mos-bindertest" && chmod 755 "$G/data/local/tmp/mos-bindertest"
+if [ ! -s "$G/linkerconfig/ld.config.txt" ]; then  # as tests/m1.sh does
+  rm -rf "$G/linkerconfig" && mkdir -p "$G/linkerconfig"
+  guest /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig >/dev/null
+fi
+check "guest linker config present" "$(ls "$G/linkerconfig")" -x ld.config.txt
+check "guest init present" "$(ls "$G/system/bin")" -x init
+check "the VM's kernel command line" "$(cat "$G/.mos/proc/cmdline" 2>&1)" androidboot.hardware=
+
+echo "== What init needs from the kernel =="
+kernel=$(guest /data/local/tmp/mos-bindertest kernel /data/local/tmp; echo "== exit $?")
+printf '%s\n' "$kernel" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$kernel" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$kernel" | grep -c '^  \[PASS\]')" -lt 14 ] || ! printf '%s\n' "$kernel" | grep -qx '== exit 0'; then
+  fail "kernel checks ran and exited 0" "$kernel"
+fi
+
+echo "== The guest's init =="
+if [ -n "$(vm_procs)" ]; then
+  fail "no VM running in this tree before the boot" "$(vm_procs)"
+fi
+out="$G/data/local/tmp/m2b-boot.out"
+t0=$(now_ms)
+if [ -n "${MOS_RENDER:-}" ]; then
+  rm -f "$G/.mos/render.log"  # the renderer writes a new one
+  "$RUN" -b -g "$MOS_RENDER" -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+else
+  "$RUN" -b -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+fi
+boot=$!
+i=0 state=
+while [ $i -lt 240 ]; do  # 60 s
+  state=$(vm /system/bin/getprop init.svc.servicemanager)
+  [ "$state" = running ] && break
+  kill -0 $boot 2>/dev/null || break
+  sleep 0.25
+  i=$((i + 1))
+done
+t1=$(now_ms)
+same "init started servicemanager (init.svc.servicemanager)" "$state" "running"
+echo "  [INFO] boot to servicemanager running: $((t1 - t0)) ms"
+log=$(cat "$G/.mos/kmsg" 2>&1)
+check "init's second stage ran (its log, the VM's /dev/kmsg)" "$log" "init: init second stage started"
+check "init created its property service socket" "$log" "Created socket '/dev/socket/property_service'"
+same "properties init loaded from the guest's build.prop (ro.build.version.sdk)" \
+  "$(vm /system/bin/getprop ro.build.version.sdk)" "31"
+same "the boot configuration is the VM's (ro.boot.hardware)" \
+  "$(vm /system/bin/getprop ro.boot.hardware)" "$(sed -n 's/.*androidboot.hardware=\([^ ]*\).*/\1/p' "$G/.mos/proc/cmdline")"
+same "ueventd's stand-in reported coldboot done (ro.cold_boot_done)" \
+  "$(vm /system/bin/getprop ro.cold_boot_done)" "true"
+same "setprop through init's property service, getprop" \
+  "$(vm /system/bin/sh -c 'setprop debug.mos.m2b ok && getprop debug.mos.m2b')" "ok"
+same "the property area is root's, as bionic requires (property_info)" \
+  "$(vm /system/bin/toybox stat -c '%u:%g %a' /dev/__properties__/property_info)" "0:0 444"
+same "init's socket, with the owner and mode it set" \
+  "$(vm /system/bin/toybox stat -c '%u:%g %a' /dev/socket/property_service)" "0:0 666"
+list=$(vm /system/bin/service list)
+check "servicemanager, started by init, answers a process that joined the VM" "$list" \
+  -F 'manager: [android.os.IServiceManager]'
+check "a process that joins the VM is root in the guest" "$(vm /system/bin/id)" "^uid=0(root)"
+i=0 state=
+while [ $i -lt 80 ]; do  # 20 s
+  state=$(vm /system/bin/getprop init.svc.hwservicemanager)
+  [ "$state" = running ] && break
+  sleep 0.25
+  i=$((i + 1))
+done
+same "init started hwservicemanager (init.svc.hwservicemanager)" "$state" "running"
+check "HIDL calls through hwservicemanager (lshal; scatter-gather buffers)" \
+  "$(vm /system/bin/lshal --neat -i 2>&1)" -F 'android.hidl.manager@1.2::IServiceManager/default'
+
+echo "== The VM's goldfish pipe (M3: the emulator's host half) =="
+bp() { sed -n "s/^$1=//p" "$G/.mos/boot-properties"; }
+i=0 v=
+while [ $i -lt 80 ]; do  # 20 s
+  v=$(vm /system/bin/getprop qemu.sf.lcd_density)
+  [ -n "$v" ] && break
+  sleep 0.25
+  i=$((i + 1))
+done
+same "init's qemu-props set the VM's boot properties, from the pipe (qemud boot-properties)" \
+  "$v $(vm /system/bin/getprop qemu.hw.mainkeys)" "$(bp qemu.sf.lcd_density) $(bp qemu.hw.mainkeys)"
+i=0
+while [ $i -lt 20 ] && ! grep -q "QemuMiscPipe: heartbeat" "$G/.mos/pipe.log" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+check "...and sent the host its heartbeat (QemuMiscPipe)" "$(cat "$G/.mos/pipe.log" 2>&1)" -F "QemuMiscPipe: heartbeat"
+egl=$(vm /data/local/tmp/mos-bindertest egl)
+if [ -n "${MOS_RENDER:-}" ]; then
+  rlog="mos-bindertest egl: $egl
+the renderer's log (.mos/render.log), its end:
+$(grep -v '^I[0-9]' "$G/.mos/render.log" 2>&1 | tail -15)
+mos-run about it: $(grep -i 'renderer' "$G/data/local/tmp/m2b-boot.out" 2>/dev/null)"
+  check "the guest's own EGL (the emulator's) comes up on the VM's renderer (gfxstream)" \
+    "$rlog" -E 'eglInitialize 1 .*EGL 1\.4, [1-9][0-9]* configs'
+  check "the guest draws on it: a GLES 2 pbuffer, cleared and read back" "$rlog" -F "(as cleared)"
+  echo "  [INFO] $(grep -m1 'renderer ready' "$G/.mos/render.log" 2>/dev/null | sed 's/^.*mos-render: //')"
+  echo "  [INFO] the guest's GL: $(printf '%s\n' "$egl" | sed -n 's/^GL_RENDERER \(.*\); cleared.*/\1/p')"
+else
+  check "the guest's own EGL (the emulator's) reaches the host's renderer service (opengles)" \
+    "$(cat "$G/.mos/pipe.log" 2>&1; echo "mos-bindertest egl: $egl")" \
+    -E 'mos-bindertest\[[0-9]+\] opengles: client flags 0, first call 10003 \(rcGetGLString\)'
+fi
+asdev=$(vm /data/local/tmp/mos-bindertest asdev; echo "== exit $?")
+printf '%s\n' "$asdev" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$asdev" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$asdev" | grep -c '^  \[PASS\]')" -lt 4 ] || ! printf '%s\n' "$asdev" | grep -qx '== exit 0'; then
+  fail "the goldfish address space device (mos-bindertest asdev)" "$asdev"
+fi
+
+echo "== The VM's input devices (M4) =="
+# A touchscreen over the display, from the VM's input server (a socket in the
+# VM's /dev/input; the runtime answers the evdev ioctls on it): the guest's
+# own getevent lists it, then reads a tap a client sends (mos-run -I).
+dev=$(vm /system/bin/getevent -p)
+check "the VM's touchscreen is in its /dev/input, as the guest's getevent sees it" "$dev" \
+  -F 'name:     "virtio_input_multi_touch_1"'
+check "...a multi-touch screen over the display (720x1280, INPUT_PROP_DIRECT)" \
+  "$(printf '%s\n' "$dev" | grep -E '0035  :|0036  :|INPUT_PROP' | tr -s ' ' | tr '\n' ' ')" \
+  -E '0035 : value 0, min 0, max 719,.*0036 : value 0, min 0, max 1279,.*INPUT_PROP_DIRECT'
+ge="$G/data/local/tmp/m2b-getevent.out"
+opened=$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)
+vm_bg "$ge" /system/bin/getevent -l -c 12
+gp=$!
+i=0
+while [ $i -lt 40 ] && [ "$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)" -le "$opened" ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+tap=$("$RUN" -I "$G" "d 0 360 640" "w 30" "m 0 370 650" "w 30" "u 0" 2>&1; echo "== exit $?")
+i=0
+while [ $i -lt 40 ] && kill -0 $gp 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
+kill $gp 2>/dev/null
+wait $gp 2>/dev/null
+got=$(cat "$ge" 2>&1; echo "mos-run -I: $tap")
+check "a tap reaches the guest (mos-run -I, getevent): down at 360,640" "$got" -E 'ABS_MT_POSITION_X +00000168'
+check "...the touch goes down and up (BTN_TOUCH)" "$(printf '%s\n' "$got" | grep BTN_TOUCH | tr -s ' ' | tr '\n' ' ')" \
+  -E 'BTN_TOUCH DOWN .*BTN_TOUCH UP'
+
+echo "== The VM's bpf maps (M4 step 2b) =="
+# bpf(2), which apps may not call, emulated: maps every process of the VM
+# shares, pinned in its /sys/fs/bpf, as bpfloader makes netd's maps and netd
+# and system_server read and write them; programs kept, never run.
+bpf=$(vm /data/local/tmp/mos-bindertest bpf; echo "== exit $?")
+printf '%s\n' "$bpf" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$bpf" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$bpf" | grep -c '^  \[PASS\]')" -lt 7 ] || ! printf '%s\n' "$bpf" | grep -qx '== exit 0'; then
+  fail "the VM's bpf maps (mos-bindertest bpf)" "$bpf"
+fi
+
+if [ -z "${MOS_RENDER:-}" ]; then
+  echo "== What netd needs from the kernel (M4 step 2), as a guest process gets it =="
+  # Android 12's netd exits without bpf maps, its netlink sockets and NFLOG;
+  # the framework waits for it. What a guest process gets here, from the host
+  # kernel (and, on a phone, the app's SELinux domain), shapes what the
+  # runtime emulates (docs/M4.md). Information only, no PASS or FAIL.
+  vm /data/local/tmp/mos-bindertest net | grep '^  \[INFO\]'
+fi
+
+if [ -n "${MOS_RENDER:-}" ]; then
+  echo "== The VM's display (M3) =="
+  # Init starts SurfaceFlinger and the emulator's composer and gralloc, and
+  # SurfaceFlinger the boot animation; a software renderer takes a while.
+  i=0 sf= ba=
+  while [ $i -lt 480 ]; do  # 120 s
+    sf=$(vm /system/bin/getprop init.svc.surfaceflinger)
+    ba=$(vm /system/bin/getprop init.svc.bootanim)
+    [ "$sf $ba" = "running running" ] && grep -q "first frame" "$G/.mos/render.log" 2>/dev/null && break
+    sleep 0.25
+    i=$((i + 1))
+  done
+  t2=$(now_ms)
+  same "init started SurfaceFlinger, on the VM's renderer (init.svc.surfaceflinger)" "$sf" "running"
+  same "...and SurfaceFlinger the boot animation (init.svc.bootanim)" "$ba" "running"
+  check "the frames they compose reach the renderer's display (the composer posts them)" \
+    "$(grep 'mos-render: ' "$G/.mos/render.log" 2>&1 | tail -8)" -F "first frame: display 0"
+  echo "  [INFO] boot to the first frame: $((t2 - t0)) ms"
+  if [ -n "${MOS_DISPLAY_HOLD:-}" ]; then
+    i=0
+    while [ $i -lt 120 ] && ! grep -q "display: the app took frame 1 " "$G/.mos/render.log" 2>/dev/null; do
+      sleep 0.25
+      i=$((i + 1))
+    done
+    check "an app's window shows them (.mos/display: the app took a frame)" \
+      "$(grep 'mos-render: display' "$G/.mos/render.log" 2>&1)" -F "display: the app took frame 1 "
+    echo "  [INFO] showing the boot animation for ${MOS_DISPLAY_HOLD} s (touches on it reach the guest)"
+    touches="$G/data/local/tmp/m2b-touches.out"
+    vm_bg "$touches" /system/bin/getevent -l
+    tp=$!
+    sleep "$MOS_DISPLAY_HOLD"
+    kill $tp 2>/dev/null
+    wait $tp 2>/dev/null
+    echo "  [INFO] $(grep 'display: the app took frame' "$G/.mos/render.log" | tail -1 | sed 's/^.*display: //') (logged at 1, 10, 100, 200...)"
+    echo "  [INFO] touches from the app's window the guest read meanwhile: $(grep -c 'BTN_TOUCH *DOWN' "$touches") (frames: $(grep -c SYN_REPORT "$touches"))"
+  fi
+fi
+
+echo "== Power off =="
+kill $boot 2>/dev/null
+wait $boot 2>/dev/null
+i=0
+while [ $i -lt 50 ] && [ -n "$(vm_procs)" ]; do sleep 0.1; i=$((i + 1)); done
+left=$(vm_procs)
+same "stopping mos-run stops every process of the VM" "$left" ""
+check "nothing to join afterwards" "$(vm /system/bin/true)" "no VM is running"
+if [ -n "$left" ]; then kill -9 $left 2>/dev/null; fi
+
+echo
+if [ "$fails" -eq 0 ]; then
+  echo "RESULT: PASS - the guest's init boots and starts servicemanager"
+else
+  echo "  (mos-run's output: $out; init's log: $G/.mos/kmsg)"
+  echo "RESULT: FAIL - $fails check(s) failed"
+fi
+[ "$fails" -eq 0 ]

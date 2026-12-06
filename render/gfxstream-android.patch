@@ -1,0 +1,179 @@
+diff --git a/gfxstream/CMakeLists.txt b/gfxstream/CMakeLists.txt
+index 766589f..8062282 100644
+--- a/gfxstream/CMakeLists.txt
++++ b/gfxstream/CMakeLists.txt
+@@ -56,7 +56,7 @@ option(USE_ANGLE_SHADER_PARSER "Build with ANGLE shader parser." OFF)
+ 
+ option(WITH_BENCHMARK "Builds benchmarking code" OFF)
+ 
+-if(UNIX AND NOT APPLE AND NOT QNX)
++if(UNIX AND NOT APPLE AND NOT QNX AND NOT ANDROID)
+     set(LINUX TRUE)
+ endif()
+ 
+@@ -91,6 +91,8 @@ if (APPLE)
+ elseif(QNX)
+     # TODO(jsimonot): fix build error
+     # add_compile_definitions(VK_USE_PLATFORM_SCREEN_QNX)
++elseif(ANDROID)
++    add_compile_definitions(VK_USE_PLATFORM_ANDROID_KHR)
+ elseif(UNIX)
+     # TODO(kaiyili, b/179477624): Add Linux specific Vulkan platform macro definitions
+     # Use X11 version of EGL platform specific definitions.
+diff --git a/gfxstream/host/CMakeLists.txt b/gfxstream/host/CMakeLists.txt
+index 31a6358..5dcfe47 100644
+--- a/gfxstream/host/CMakeLists.txt
++++ b/gfxstream/host/CMakeLists.txt
+@@ -61,6 +61,8 @@ elseif (WIN32)
+     set(stream-server-core-platform-sources NativeSubWindow_win32.cpp)
+ elseif (QNX)
+     set(stream-server-core-platform-sources NativeSubWindow_qnx.cpp)
++elseif (ANDROID)
++    set(stream-server-core-platform-sources NativeSubWindow_android.cpp)
+ else()
+     set(stream-server-core-platform-sources NativeSubWindow_x11.cpp)
+ endif()
+@@ -161,6 +163,18 @@ if(BUILD_STANDALONE)
+         gfxstream-gl-host-common)
+ endif()
+ 
++# MultiOS (render/build.sh): mos-render, the VM's renderer, with the backend
++# linked in rather than loaded (one program, one C++ runtime). Its own
++# warnings are errors; gfxstream's headers are not system headers here.
++if(MOS_RENDER_SOURCE)
++    add_executable(mos-render ${MOS_RENDER_SOURCE} render_api.cpp virtio-gpu-gfxstream-renderer.cpp)
++    target_include_directories(mos-render PRIVATE ${MOS_RENDER_INCLUDE})
++    set_source_files_properties(${MOS_RENDER_SOURCE} PROPERTIES COMPILE_OPTIONS
++        "-Wall;-Wextra;-Werror;-Wno-unused-parameter;-Wno-missing-field-initializers;-Wno-extern-c-compat;-Wno-return-type-c-linkage")
++    target_link_libraries(mos-render PRIVATE gfxstream_common_utils gfxstream_backend_common gfxstream_features
++        gfxstream_host_tracing gfxstream_backend_static gfxstream-gl-host-common z)
++endif()
++
+ if (APPLE)
+     set_target_properties(gfxstream_backend
+         PROPERTIES
+diff --git a/gfxstream/host/apigen-codec-common/CMakeLists.txt b/gfxstream/host/apigen-codec-common/CMakeLists.txt
+index f7a2d7f..597e19d 100644
+--- a/gfxstream/host/apigen-codec-common/CMakeLists.txt
++++ b/gfxstream/host/apigen-codec-common/CMakeLists.txt
+@@ -2,7 +2,7 @@ if (APPLE)
+     set(apigen-codec-common-platform-sources)
+ elseif (WIN32)
+     set(apigen-codec-common-platform-sources)
+-elseif (QNX)
++elseif (QNX OR ANDROID)
+     set(apigen-codec-common-platform-sources)
+ else()
+     set(apigen-codec-common-platform-sources X11Support.cpp)
+diff --git a/gfxstream/host/gl/glestranslator/EGL/CMakeLists.txt b/gfxstream/host/gl/glestranslator/EGL/CMakeLists.txt
+index 2d195f5..464c365 100644
+--- a/gfxstream/host/gl/glestranslator/EGL/CMakeLists.txt
++++ b/gfxstream/host/gl/glestranslator/EGL/CMakeLists.txt
+@@ -21,6 +21,8 @@ set(egl-translator-linux-sources
+     CoreProfileConfigs_linux.cpp EglOsApi_egl.cpp EglOsApi_glx.cpp X11ErrorHandler.cpp)
+ set(egl-translator-qnx-sources
+     EglOsApi_egl.cpp)
++set(egl-translator-android-sources
++    CoreProfileConfigs_linux.cpp EglOsApi_egl.cpp)
+ if (WIN32)
+     add_library(
+         EGL_translator_static
+@@ -36,6 +38,11 @@ elseif (QNX)
+         EGL_translator_static
+         ${egl-translator-common-sources}
+         ${egl-translator-qnx-sources})
++elseif (ANDROID)
++    add_library(
++        EGL_translator_static
++        ${egl-translator-common-sources}
++        ${egl-translator-android-sources})
+ else()
+     add_library(
+         EGL_translator_static
+@@ -65,6 +72,8 @@ elseif (APPLE)
+     target_link_libraries(EGL_translator_static PUBLIC "-framework AppKit -framework IOSurface")
+ elseif (QNX)
+     target_link_libraries(EGL_translator_static PUBLIC "-lscreen -lregex -lEGL -lGLESv2")
++elseif (ANDROID)
++    target_link_libraries(EGL_translator_static PUBLIC "-ldl -landroid")
+ else()
+     target_link_libraries(EGL_translator_static PUBLIC "-ldl -lpthread")
+ endif()
+diff --git a/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp b/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
+index 2fca845..4c015f4 100644
+--- a/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
++++ b/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
+@@ -328,6 +328,7 @@ private:
+     EGLDisplay mDisplay = EGL_NO_DISPLAY;
+     EglOsEglDispatcher mDispatcher;
+     bool mHeadless = false;
++    bool mSurfaceless = true;  // EGL_KHR_surfaceless_context
+     std::string mClientExts;
+     std::string mVendor;
+     GlesVersion mGlesVersion;
+@@ -393,6 +394,7 @@ EglOsEglDisplay::EglOsEglDisplay(bool nullEgl) {
+     if (clientExts) {
+         mClientExts = clientExts;
+     }
++    mSurfaceless = clientExts && emugl::hasExtension(clientExts, "EGL_KHR_surfaceless_context");
+ 
+     if (vendor) {
+         mVendor = vendor;
+@@ -678,6 +680,18 @@ Surface* EglOsEglDisplay::createPbufferSurface(const PixelFormat* pixelFormat,
+     //     return nullptr;
+     // }
+     // return new EglOsEglSurface(EglOS::Surface::PBUFFER, surface);
++    if (!mSurfaceless) {
++        // MultiOS: an EGL without EGL_KHR_surfaceless_context (the Android
++        // emulator's, some phones') makes no context current without a
++        // surface. The translator draws into its own framebuffers, so a
++        // 1x1 pbuffer of the same config is all makeCurrent needs.
++        const EglOsEglPixelFormat* format = (const EglOsEglPixelFormat*)pixelFormat;
++        const EGLint attrib[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
++        EGLSurface surface = mDispatcher.eglCreatePbufferSurface(mDisplay, format->mConfigId, attrib);
++        if (surface != EGL_NO_SURFACE) {
++            return new EglOsEglSurface(EglOS::Surface::PBUFFER, surface);
++        }
++    }
+     return new EglOsEglSurface(EglOS::Surface::PBUFFER, 0);
+ }
+ 
+diff --git a/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt b/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt
+index b77678e..0e5524a 100644
+--- a/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt
++++ b/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt
+@@ -41,7 +41,7 @@ if (NOT MSVC)
+ endif()
+ target_compile_options(GLcommon PUBLIC -Wno-inconsistent-missing-override)
+ 
+-if (LINUX)
++if (LINUX OR ANDROID)
+     target_link_libraries(GLcommon PRIVATE "-ldl" "-Wl,-Bsymbolic")
+ endif()
+ 
+diff --git a/gfxstream/host/vulkan/vk_android_native_buffer_gfxstream.h b/gfxstream/host/vulkan/vk_android_native_buffer_gfxstream.h
+index 70f3696..6a440dc 100644
+--- a/gfxstream/host/vulkan/vk_android_native_buffer_gfxstream.h
++++ b/gfxstream/host/vulkan/vk_android_native_buffer_gfxstream.h
+@@ -18,7 +18,7 @@
+ #define __VK_ANDROID_NATIVE_BUFFER_H__
+ 
+ /* MESA: A hack to avoid #ifdefs in driver code. */
+-#if defined(ANDROID)
++#if defined(ANDROID) && __has_include(<cutils/native_handle.h>)
+ #include <cutils/native_handle.h>
+ #include <vulkan/vulkan.h>
+ 
+diff --git a/aemu/base/CMakeLists.txt b/aemu/base/CMakeLists.txt
+index ff18c93..958fd5e 100644
+--- a/aemu/base/CMakeLists.txt
++++ b/aemu/base/CMakeLists.txt
+@@ -83,6 +83,8 @@ if (BUILD_STANDALONE)
+         set(aemu-base-platform-deps Shlwapi)
+     elseif (QNX)
+         set(aemu-base-platform-deps dl)
++    elseif(ANDROID)
++        set(aemu-base-platform-deps dl log)
+     elseif(LINUX)
+         set(aemu-base-platform-deps dl rt)
+     elseif(APPLE)
