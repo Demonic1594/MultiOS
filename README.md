@@ -25,7 +25,7 @@ animation is rendered. Step 1 (the pipe) is done in CI and on the phone.
 Step 3 done: the renderer, built with the NDK, runs in the test app on the
 phone's GPU (Adreno 830) and the guest's GLES draws through it. Step 4
 built: the test app's guest boots to SurfaceFlinger and the boot animation,
-which the app shows in its window (phone to confirm).
+which the app shows in its window (passes in CI's emulator; phone to confirm).
 
 ## Run the tests on your phone (no PC needed)
 

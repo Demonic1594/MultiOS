@@ -138,7 +138,7 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
-- **M3 step 4 (the app window): BUILT, CI and the phone to confirm**
+- **M3 step 4 (the app window): BUILT, passes in CI (the emulator, run 47662259274), the phone to confirm**
   (`docs/M3.md`, "Step 4"): the minimal tree (`ci/guest.sh`) now boots to
   SurfaceFlinger and the boot animation (the graphics programs and the HAL
   libraries they `dlopen`; mkguest: a closure that follows the linker's
