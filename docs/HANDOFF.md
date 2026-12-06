@@ -138,7 +138,7 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 graphics: SurfaceFlinger with a GPU (gralloc, hwcomposer, EGL for the
+1. M3 graphics (plan with prior art and trade-offs: `docs/M3.md`): SurfaceFlinger with a GPU (gralloc, hwcomposer, EGL for the
    VM in place of the emulator's goldfish ones; gfxstream per DESIGN.md),
    so `DisplayManagerService` gets its display and the boot goes on.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
