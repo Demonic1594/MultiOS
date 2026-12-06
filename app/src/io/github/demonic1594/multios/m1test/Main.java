@@ -31,7 +31,8 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * Runs the milestone tests from inside an ordinary app: M1, the loader
- * (tests/m1.sh), then M2, binder between guest processes (tests/m2.sh).
+ * (tests/m1.sh), then M2, binder between guest processes (tests/m2.sh), then
+ * M2b, the guest's own init booting (tests/m2b.sh).
  *
  * <p>The only file the app executes is mos-run, shipped as lib/ABI/libmosrun.so
  * and unpacked by Android into the read-only native library dir. The guest
@@ -139,6 +140,7 @@ public class Main extends Activity {
       copyAsset("guest.tar.gz", tgz);
       copyAsset("m1.sh", new File(work, "m1.sh"));
       copyAsset("m2.sh", new File(work, "m2.sh"));
+      copyAsset("m2b.sh", new File(work, "m2b.sh"));
       copyAsset("mos-bindertest", bindertest);
       exec("/system/bin/tar", "-xzf", tgz.getPath(), "-C", guest.getPath());
       tgz.delete();
@@ -149,6 +151,7 @@ public class Main extends Activity {
     String[][] tests = {
       {"m1.sh", mosRun, guest.getPath()},
       {"m2.sh", mosRun, guest.getPath(), bindertest.getPath()},
+      {"m2b.sh", mosRun, guest.getPath(), bindertest.getPath()},
     };
     for (String[] t : tests) {
       String[] cmd = new String[t.length + 1];

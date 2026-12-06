@@ -1,0 +1,138 @@
+#!/bin/sh
+# MultiOS milestone 2b check: the guest's own init boots in the runtime. Run
+# as the VM's init (mos-run -b), Android 12's init (second stage) builds the
+# property area, serves properties and starts its core services,
+# servicemanager among them; processes that join the VM (mos-run -a, like
+# `adb shell`) see its properties and its servicemanager. Before that, the
+# kernel behaviour init relies on, as the runtime emulates it for the guest:
+# capabilities, file owners, the signal mask, unix socket names and peer
+# credentials, mounts, kernel tunables, file labels (mos-bindertest kernel).
+#
+#   sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
+#
+# The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
+# copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
+# Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
+# and exits non-zero on failure.
+set -u
+if [ $# -ne 3 ]; then
+  echo "usage: $0 MOS_RUN GUEST_ROOT MOS_BINDERTEST" >&2
+  exit 2
+fi
+RUN=$1
+G=$(cd "$2" && pwd -P) || exit 2
+BT=$3
+fails=0
+
+pass() { echo "  [PASS] $1"; }
+fail() {
+  echo "  [FAIL] $1"
+  printf '%s\n' "$2" | head -30 | sed 's/^/         | /'
+  fails=$((fails + 1))
+}
+guest() { "$RUN" -r "$G" "$@" 2>&1; }  # a VM of its own
+vm() { "$RUN" -a -r "$G" "$@" 2>&1; }  # a process in the booted VM
+check() {
+  name=$1 out=$2
+  shift 2
+  if printf '%s\n' "$out" | grep -q "$@"; then pass "$name"; else fail "$name" "$out"; fi
+}
+same() {
+  if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "got: $2
+want: $3"; fi
+}
+# Processes of a VM running in this tree (they all carry mos-run's arguments).
+vm_procs() {
+  for f in /proc/[0-9]*/cmdline; do
+    tr '\0' ' ' <"$f" 2>/dev/null | grep -qF -- "-r $G " && echo "${f#/proc/}"
+  done | sed 's|/cmdline||'
+}
+now_ms() {  # from /proc/uptime ("12345.67 ...")
+  read -r up _ </proc/uptime
+  echo $((${up%.*} * 1000 + $(echo "${up#*.}" | sed 's/^0*//;s/^$/0/') * 10))
+}
+
+echo "== Host =="
+echo "  $(uname -m), kernel $(uname -r)"
+if command -v getprop >/dev/null 2>&1; then
+  echo "  Android SDK $(getprop ro.build.version.sdk), model $(getprop ro.product.model)"
+fi
+echo "  SELinux context $(cat /proc/self/attr/current 2>/dev/null | tr -d '\0' || echo '(none)')"
+echo "  guest root $G"
+
+echo "== Setup =="
+mkdir -p "$G/data/local/tmp"
+cp "$BT" "$G/data/local/tmp/mos-bindertest" && chmod 755 "$G/data/local/tmp/mos-bindertest"
+if [ ! -s "$G/linkerconfig/ld.config.txt" ]; then  # as tests/m1.sh does
+  rm -rf "$G/linkerconfig" && mkdir -p "$G/linkerconfig"
+  guest /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig >/dev/null
+fi
+check "guest linker config present" "$(ls "$G/linkerconfig")" -x ld.config.txt
+check "guest init present" "$(ls "$G/system/bin")" -x init
+check "the VM's kernel command line" "$(cat "$G/.mos/proc/cmdline" 2>&1)" androidboot.hardware=
+
+echo "== What init needs from the kernel =="
+kernel=$(guest /data/local/tmp/mos-bindertest kernel /data/local/tmp; echo "== exit $?")
+printf '%s\n' "$kernel" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$kernel" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$kernel" | grep -c '^  \[PASS\]')" -lt 11 ] || ! printf '%s\n' "$kernel" | grep -qx '== exit 0'; then
+  fail "kernel checks ran and exited 0" "$kernel"
+fi
+
+echo "== The guest's init =="
+if [ -n "$(vm_procs)" ]; then
+  fail "no VM running in this tree before the boot" "$(vm_procs)"
+fi
+out="$G/data/local/tmp/m2b-boot.out"
+t0=$(now_ms)
+"$RUN" -b -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+boot=$!
+i=0 state=
+while [ $i -lt 240 ]; do  # 60 s
+  state=$(vm /system/bin/getprop init.svc.servicemanager)
+  [ "$state" = running ] && break
+  kill -0 $boot 2>/dev/null || break
+  sleep 0.25
+  i=$((i + 1))
+done
+t1=$(now_ms)
+same "init started servicemanager (init.svc.servicemanager)" "$state" "running"
+echo "  [INFO] boot to servicemanager running: $((t1 - t0)) ms"
+log=$(cat "$G/.mos/kmsg" 2>&1)
+check "init's second stage ran (its log, the VM's /dev/kmsg)" "$log" "init: init second stage started"
+check "init created its property service socket" "$log" "Created socket '/dev/socket/property_service'"
+same "properties init loaded from the guest's build.prop (ro.build.version.sdk)" \
+  "$(vm /system/bin/getprop ro.build.version.sdk)" "31"
+same "the boot configuration is the VM's (ro.boot.hardware)" \
+  "$(vm /system/bin/getprop ro.boot.hardware)" "$(sed -n 's/.*androidboot.hardware=\([^ ]*\).*/\1/p' "$G/.mos/proc/cmdline")"
+same "ueventd's stand-in reported coldboot done (ro.cold_boot_done)" \
+  "$(vm /system/bin/getprop ro.cold_boot_done)" "true"
+same "setprop through init's property service, getprop" \
+  "$(vm /system/bin/sh -c 'setprop debug.mos.m2b ok && getprop debug.mos.m2b')" "ok"
+same "the property area is root's, as bionic requires (property_info)" \
+  "$(vm /system/bin/toybox stat -c '%u:%g %a' /dev/__properties__/property_info)" "0:0 444"
+same "init's socket, with the owner and mode it set" \
+  "$(vm /system/bin/toybox stat -c '%u:%g %a' /dev/socket/property_service)" "0:0 666"
+list=$(vm /system/bin/service list)
+check "servicemanager, started by init, answers a process that joined the VM" "$list" \
+  -F 'manager: [android.os.IServiceManager]'
+check "a process that joins the VM is root in the guest" "$(vm /system/bin/id)" "^uid=0(root)"
+
+echo "== Power off =="
+kill $boot 2>/dev/null
+wait $boot 2>/dev/null
+i=0
+while [ $i -lt 50 ] && [ -n "$(vm_procs)" ]; do sleep 0.1; i=$((i + 1)); done
+left=$(vm_procs)
+same "stopping mos-run stops every process of the VM" "$left" ""
+check "nothing to join afterwards" "$(vm /system/bin/true)" "no VM is running"
+if [ -n "$left" ]; then kill -9 $left 2>/dev/null; fi
+
+echo
+if [ "$fails" -eq 0 ]; then
+  echo "RESULT: PASS - the guest's init boots and starts servicemanager"
+else
+  echo "  (mos-run's output: $out; init's log: $G/.mos/kmsg)"
+  echo "RESULT: FAIL - $fails check(s) failed"
+fi
+[ "$fails" -eq 0 ]

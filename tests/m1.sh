@@ -78,6 +78,10 @@ same "argv[0] multi-call dispatch (toybox as 'ls')" \
 same "guest shell (mksh) runs" "$(guest /system/bin/sh -c 'echo $((6 * 7))')" "42"
 guest /system/bin/toybox false >/dev/null
 same "exit status comes back" "$?" "1"
+# The guest's properties are its own: none until its init has built them
+# in the guest's /dev (tests/m2b.sh), never the host's. Remove any a boot
+# left, as the next boot would.
+rm -rf "$G/dev/__properties__"
 same "guest sees no host system properties" "$(guest /system/bin/getprop ro.build.version.sdk)" ""
 check "/proc is the host kernel's, with our filter on top" \
   "$(guest /system/bin/toybox grep '^Seccomp:' /proc/self/status)" -E '^Seccomp:[[:space:]]+2$'

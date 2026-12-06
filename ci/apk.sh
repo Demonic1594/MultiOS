@@ -3,7 +3,7 @@
 # (manifest + assets), javac, d8, zip in classes.dex and the native lib,
 # zipalign, apksigner. Inputs: build/mos-run-android-ARCH,
 # build/mos-bindertest-android-ARCH and build/guest-ARCH.tar.gz (ci/build.sh,
-# ci/guest.sh), tests/m1.sh, tests/m2.sh, app/.
+# ci/guest.sh), tests/m1.sh, tests/m2.sh, tests/m2b.sh, app/.
 #
 #   ci/apk.sh arm64|x86_64
 #
@@ -46,7 +46,7 @@ apk=build/multios-test-$arch.apk
 rm -rf "$out"
 mkdir -p "$out/assets" "$out/classes" "$out/dex" "$out/lib/$abi"
 cp "build/guest-$arch.tar.gz" "$out/assets/guest.tar.gz"
-cp tests/m1.sh tests/m2.sh "$out/assets/"
+cp tests/m1.sh tests/m2.sh tests/m2b.sh "$out/assets/"
 cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 

@@ -5,6 +5,10 @@
 //   mos-bindertest serve NAME    register service NAME and serve it
 //   mos-bindertest client NAME   call it; prints [PASS]/[FAIL] lines, exits 1 on failure
 //   mos-bindertest creds         the guest's credentials (get/set*id); same output
+//   mos-bindertest kernel DIR    what init needs from the kernel, emulated:
+//                                capabilities, file owners, the signal mask, unix
+//                                socket names and peer credentials, mounts, tunables
+//                                (DIR: a writable guest directory); same output
 //
 // The client checks: lookup through servicemanager, ping, a call with the
 // caller's pid/uid as the driver reports them (also after the caller changes
@@ -15,6 +19,7 @@
 //
 // AIBinder/AParcel are NDK API (29+). Service manager and thread pool calls
 // are platform-only, so they are looked up in the guest's libbinder_ndk.so.
+#define _GNU_SOURCE
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
@@ -25,10 +30,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/capability.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/auxv.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 
+#undef ECHO  // <termbits.h>
 enum {
   ECHO = FIRST_CALL_TRANSACTION,  // string -> "echo:"+string, calling pid, calling uid
   WRITE_FD,                       // fd -> writes a line to it
@@ -349,10 +367,238 @@ static int creds(void) {
   return fails ? 1 : 0;
 }
 
+// ---- what init needs from the kernel ----------------------------------------------
+#define ALL_CAPS ((1ULL << 41) - 1)  // CAP_CHOWN .. CAP_CHECKPOINT_RESTORE
+static uint64_t caps(int which) {    // 0 effective, 1 permitted, 2 inheritable
+  struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct d[2];
+  memset(d, 0, sizeof d);
+  if (syscall(__NR_capget, &h, d)) return ~0ULL;
+  uint32_t lo = which == 0 ? d[0].effective : which == 1 ? d[0].permitted : d[0].inheritable;
+  uint32_t hi = which == 0 ? d[1].effective : which == 1 ? d[1].permitted : d[1].inheritable;
+  return lo | (uint64_t)hi << 32;
+}
+static int set_caps(uint64_t eff, uint64_t prm, uint64_t inh) {
+  struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct d[2] = {{(uint32_t)eff, (uint32_t)prm, (uint32_t)inh},
+                                        {(uint32_t)(eff >> 32), (uint32_t)(prm >> 32), (uint32_t)(inh >> 32)}};
+  return (int)syscall(__NR_capset, &h, d);
+}
+// Run fn in a child (it may drop privileges for good); its failures count.
+static void in_child(void (*fn)(void *), void *arg) {
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) {
+    fn(arg);
+    fflush(stdout);
+    _exit(fails);
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  fails += WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+static void owner_of(const char *path, char *out, size_t cap) {
+  struct stat st;
+  if (stat(path, &st)) snprintf(out, cap, "stat: %s", strerror(errno));
+  else snprintf(out, cap, "%d:%d", (int)st.st_uid, (int)st.st_gid);
+}
+
+static const char *self_exe, *kdir;
+
+// The way init starts a service with capabilities (Service::Start): keep
+// them across setuid, then set exactly those, ambient so they survive exec.
+static void service_caps(void *arg) {
+  (void)arg;
+  char d[256];
+  unsigned long sb = (unsigned long)prctl(PR_GET_SECUREBITS);
+  int s1 = prctl(PR_SET_SECUREBITS, sb | (1 << 4) | (1 << 5));  // KEEP_CAPS, locked
+  int g = setresgid(1000, 1000, 1000), u = setresuid(1000, 1000, 1000);
+  uint64_t eff = caps(0), prm = caps(1);
+  uint64_t keep = 1ULL << CAP_NET_BIND_SERVICE;
+  int cs = set_caps(keep | 1ULL << CAP_SETPCAP, keep | 1ULL << CAP_SETPCAP, keep);
+  int drop = prctl(PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0);
+  int cs2 = set_caps(keep, keep, keep);
+  errno = 0;
+  int drop2 = prctl(PR_CAPBSET_DROP, CAP_SYS_BOOT, 0, 0, 0);
+  int drop2_err = errno;
+  int amb = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_NET_BIND_SERVICE, 0, 0);
+  snprintf(d, sizeof d,
+           "securebits %d, setresgid %d setresuid %d: eff %#llx prm %#llx; capset %d, bounding drop %d, "
+           "capset %d, drop without SETPCAP %d/%s, ambient raise %d",
+           s1, g, u, (unsigned long long)eff, (unsigned long long)prm, cs, drop, cs2, drop2, strerror(drop2_err), amb);
+  result(s1 == 0 && g == 0 && u == 0 && eff == 0 && prm == ALL_CAPS && cs == 0 && drop == 0 && cs2 == 0 &&
+             drop2 == -1 && drop2_err == EPERM && amb == 0 && prctl(PR_CAPBSET_READ, CAP_SYS_ADMIN) == 0,
+         "a service's capabilities, as init sets them (keep-caps, capset, bounding set, ambient)", d);
+  fflush(stdout);
+  execl(self_exe, self_exe, "kernel-after-exec", (char *)NULL);
+  result(0, "exec", strerror(errno));
+}
+
+static int after_exec(void) {
+  char d[128];
+  uint64_t keep = 1ULL << CAP_NET_BIND_SERVICE;
+  snprintf(d, sizeof d, "uid %d, eff %#llx prm %#llx inh %#llx", getuid(), (unsigned long long)caps(0),
+           (unsigned long long)caps(1), (unsigned long long)caps(2));
+  result(getuid() == 1000 && caps(0) == keep && caps(1) == keep && caps(2) == keep,
+         "after exec, a non-root service has its ambient capabilities", d);
+  return fails ? 1 : 0;
+}
+
+static void plain_setuid(void *arg) {
+  (void)arg;
+  char d[128];
+  int u = setuid(1000);
+  snprintf(d, sizeof d, "setuid %d: eff %#llx prm %#llx", u, (unsigned long long)caps(0), (unsigned long long)caps(1));
+  result(u == 0 && caps(0) == 0 && caps(1) == 0, "root becoming a user loses its capabilities", d);
+}
+
+// A non-root process creates files as itself and may not give them away.
+static void user_files(void *arg) {
+  char *path = arg, d[256], own[64], own2[64];
+  gid_t gs[1] = {1004};
+  setgroups(1, gs);
+  setresgid(1000, 1000, 1000);
+  setresuid(1000, 1000, 1000);
+  int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  owner_of(path, own, sizeof own);
+  errno = 0;
+  int c1 = chown(path, 2000, -1);
+  int c1_err = errno;
+  int c2 = chown(path, -1, 1004);
+  owner_of(path, own2, sizeof own2);
+  snprintf(d, sizeof d, "open %d, owner %s; chown to 2000 %d/%s; chgrp to 1004 (a group of ours) %d: %s", fd >= 0, own,
+           c1, strerror(c1_err), c2, own2);
+  result(fd >= 0 && !strcmp(own, "1000:1000") && c1 == -1 && c1_err == EPERM && c2 == 0 && !strcmp(own2, "1000:1004"),
+         "a user's files are its own, and it may not give them away", d);
+  if (fd >= 0) close(fd);
+}
+
+// A process that changed its ids, as its peer sees it: connects, says so on
+// the pipe, and waits for the server to hang up.
+static void peer_client(struct sockaddr_un *a, int ready) {
+  setresgid(1000, 1000, 1000);
+  setresuid(1000, 1000, 1000);
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (connect(s, (struct sockaddr *)a, sizeof *a)) _exit(1);
+  write(ready, "c", 1);
+  char c;
+  read(s, &c, 1);
+  _exit(0);
+}
+
+static int kernel(void) {
+  char d[512], p1[256], p2[256], own[64], own2[64];
+  uint64_t eff = caps(0), prm = caps(1), inh = caps(2);
+  errno = 0;
+  int last = prctl(PR_CAPBSET_READ, 40, 0, 0, 0), beyond = prctl(PR_CAPBSET_READ, 41, 0, 0, 0);
+  int beyond_err = errno;
+  snprintf(d, sizeof d, "eff %#llx prm %#llx inh %#llx, bounding set: cap 40 %d, cap 41 %d/%s", (unsigned long long)eff,
+           (unsigned long long)prm, (unsigned long long)inh, last, beyond, strerror(beyond_err));
+  result(eff == ALL_CAPS && prm == ALL_CAPS && inh == 0 && last == 1 && beyond == -1 && beyond_err == EINVAL,
+         "root starts with every capability", d);
+  in_child(service_caps, NULL);
+  in_child(plain_setuid, NULL);
+
+  // Owners
+  snprintf(p1, sizeof p1, "%s/mos-owned", kdir);
+  unlink(p1);
+  int fd = open(p1, O_WRONLY | O_CREAT | O_EXCL, 0600);
+  owner_of(p1, own, sizeof own);
+  int c = chown(p1, 1000, 1001);
+  owner_of(p1, own2, sizeof own2);
+  struct stat fst;
+  fstat(fd, &fst);
+  snprintf(d, sizeof d, "created: %s; chown 1000:1001 %d: stat %s, fstat %d:%d", own, c, own2, (int)fst.st_uid,
+           (int)fst.st_gid);
+  result(fd >= 0 && !strcmp(own, "0:0") && c == 0 && !strcmp(own2, "1000:1001") && fst.st_uid == 1000 &&
+             fst.st_gid == 1001,
+         "root's files are root's, and chown changes the owner the guest sees", d);
+  close(fd);
+  unlink(p1);
+  snprintf(p2, sizeof p2, "%s/mos-user-file", kdir);
+  unlink(p2);
+  in_child(user_files, p2);
+  unlink(p2);
+
+  // The signal mask
+  sigset_t set, cur, pend;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  sigaddset(&set, SIGSYS);
+  sigprocmask(SIG_BLOCK, &set, NULL);
+  sigprocmask(SIG_BLOCK, NULL, &cur);
+  signal(SIGUSR1, SIG_DFL);  // would kill us if delivered
+  raise(SIGUSR1);
+  sigpending(&pend);
+  snprintf(d, sizeof d, "SIGUSR1 blocked %d, pending %d; SIGSYS blocked %d", sigismember(&cur, SIGUSR1),
+           sigismember(&pend, SIGUSR1), sigismember(&cur, SIGSYS));
+  result(sigismember(&cur, SIGUSR1) == 1 && sigismember(&pend, SIGUSR1) == 1 && sigismember(&cur, SIGSYS) == 0,
+         "sigprocmask blocks signals (but never SIGSYS)", d);
+  signal(SIGUSR1, SIG_IGN);
+  sigprocmask(SIG_UNBLOCK, &set, NULL);
+
+  // Unix socket names and peers
+  struct sockaddr_un a = {.sun_family = AF_UNIX}, got = {0};
+  snprintf(a.sun_path, sizeof a.sun_path, "%s/mos-sock", kdir);
+  unlink(a.sun_path);
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  int b = bind(ls, (struct sockaddr *)&a, sizeof a);
+  listen(ls, 1);
+  socklen_t gl = sizeof got;
+  getsockname(ls, (struct sockaddr *)&got, &gl);
+  int pipefd[2];
+  pipe(pipefd);
+  fflush(stdout);
+  pid_t peer = fork();
+  if (peer == 0) peer_client(&a, pipefd[1]);
+  char ready = 0;
+  read(pipefd[0], &ready, 1);
+  int cs = accept(ls, NULL, NULL);
+  struct ucred cr = {0};
+  socklen_t cl = sizeof cr;
+  int pc = getsockopt(cs, SOL_SOCKET, SO_PEERCRED, &cr, &cl);
+  char con[64] = "";
+  socklen_t conl = sizeof con;
+  int ps = getsockopt(cs, SOL_SOCKET, SO_PEERSEC, con, &conl);
+  snprintf(d, sizeof d, "bind %d, getsockname \"%s\"; peer: SO_PEERCRED %d uid %d gid %d, SO_PEERSEC %d \"%s\"", b,
+           got.sun_path, pc, (int)cr.uid, (int)cr.gid, ps, con);
+  result(b == 0 && !strcmp(got.sun_path, a.sun_path) && pc == 0 && cr.uid == 1000 && cr.gid == 1000 && ps == 0 &&
+             !strcmp(con, "u:r:kernel:s0"),
+         "unix sockets: the guest's path, the peer's guest uid and context", d);
+  close(cs);
+  close(ls);
+  waitpid(peer, NULL, 0);
+  unlink(a.sun_path);
+
+  // Mounts, namespaces, tunables, labels
+  int m = mount("tmpfs", kdir, "tmpfs", MS_NOSUID, "mode=0755"), un = unshare(CLONE_NEWNS);
+  errno = 0;
+  int m2 = mount("tmpfs", "/no/such/dir", "tmpfs", 0, NULL);
+  int m2_err = errno;
+  snprintf(d, sizeof d, "mount %d, unshare(CLONE_NEWNS) %d, mount on a missing dir %d/%s", m, un, m2, strerror(m2_err));
+  result(m == 0 && un == 0 && m2 == -1 && m2_err == ENOENT, "mounts and mount namespaces succeed (one tree)", d);
+  char v[16] = "";
+  FILE *f = fopen("/proc/sys/kernel/kptr_restrict", "r");
+  FILE *w = fopen("/proc/sys/kernel/kptr_restrict", "w");
+  if (w) fputs("2\n", w), fclose(w);
+  if (f) fscanf(f, "%15s", v), fclose(f);
+  snprintf(d, sizeof d, "kptr_restrict: open %d/%d, reads back \"%s\"", f != NULL, w != NULL, v);
+  result(f && w && !strcmp(v, "2"), "kernel tunables are the VM's (write, read back)", d);
+  char label[128] = "";
+  ssize_t ll = getxattr("/system/bin/sh", "security.selinux", label, sizeof label - 1);
+  int sl = setxattr("/system/bin/sh", "security.selinux", "u:object_r:shell_exec:s0", 25, 0);
+  snprintf(d, sizeof d, "getxattr %zd \"%s\", setxattr %d", ll, label, sl);
+  result(ll > 0 && !strncmp(label, "u:object_r:", 11) && sl == 0, "files have SELinux labels", d);
+  return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+  self_exe = argv[0];
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
+  if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
+  if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME | creds\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR\n", argv[0]);
     return 2;
   }
   load_platform_api();

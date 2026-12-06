@@ -13,7 +13,10 @@ root instead of on the host.
       # MINI = just those programs, their interpreter and every library they
       # need (DT_NEEDED closure), plus the files in MINIMAL_EXTRAS
 
-Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs).
+Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs),
+stand-ins for the two boot daemons whose work is done here or by the runtime
+(ueventd, apexd: install_standins), and the VM's kernel command line
+(.mos/proc/cmdline).
 
 Stdlib only. Needs `debugfs` on PATH.
 """
@@ -43,6 +46,11 @@ MINIMAL_EXTRAS = (
     "/system/etc/public.libraries.txt", "/apex/apex-info-list.xml",
     "/apex/*/apex_manifest.pb", "/apex/*/etc/linker.config.pb",
     "/*/etc/selinux/*_contexts",  # service, property, file contexts (servicemanager...)
+    # init: its rc files, the property files it loads, what libprocessgroup reads
+    "/system/etc/init/hw/*.rc", "/system/etc/init/*.rc", "/system_ext/etc/init/*.rc",
+    "/product/etc/init/*.rc", "/odm/etc/init/*.rc", "/vendor/etc/init/*.rc", "/vendor/etc/init/hw/*.rc",
+    "/*/build.prop", "/*/etc/build.prop", "/*/default.prop", "/vendor/odm/etc/build.prop",
+    "/system/etc/cgroups.json", "/system/etc/task_profiles.json", "/vendor/etc/fstab.*",
 )
 # Empty directories a minimal tree still needs.
 MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev")
@@ -423,6 +431,59 @@ def copy_subset(root, out, files, links):
             shutil.copy2(src, dst)
 
 
+# ---- boot -----------------------------------------------------------------------
+# Daemons of the boot whose work is done before the guest starts, replaced by
+# scripts that report it done (init waits for both, and reboots if apexd
+# fails):
+#  - ueventd populates /dev from the kernel's devices ("coldboot") and sets
+#    ro.cold_boot_done; the runtime provides the guest's /dev instead.
+#  - apexd mounts the APEXes ("bootstrap", then "activated", "ready");
+#    flatten_apexes did that here.
+STANDINS = {
+    "/system/bin/ueventd": """#!/system/bin/sh
+# MultiOS stand-in for ueventd: the runtime provides /dev, so there is no
+# coldboot to do. It stays, as ueventd does (init restarts critical services).
+setprop ro.cold_boot_done true
+while :; do sleep 86400; done
+""",
+    "/system/bin/apexd": """#!/system/bin/sh
+# MultiOS stand-in for apexd: the APEXes are already in /apex (flattened when
+# the guest tree was built), as apexd would mount them.
+case "$1" in
+  --*) exit 0 ;;
+esac
+setprop apexd.status activated
+setprop apexd.status ready
+""",
+}
+
+
+def install_standins(root):
+    for gpath, text in STANDINS.items():
+        path = os.path.join(root, gpath.lstrip("/"))
+        if os.path.lexists(path):
+            os.unlink(path)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+    return sorted(STANDINS)
+
+
+def write_cmdline(root):
+    """The VM's kernel command line (the runtime shows it as /proc/cmdline):
+    the hardware the vendor partition is for, from its init.<hardware>.rc,
+    so init loads that rc file and the vendor's HALs by name."""
+    hw = sorted(f[len("init."):-len(".rc")] for f in os.listdir(os.path.join(root, "vendor/etc/init/hw"))
+                if f.startswith("init.") and f.endswith(".rc")) if os.path.isdir(
+        os.path.join(root, "vendor/etc/init/hw")) else []
+    line = " ".join(f"androidboot.hardware={h}" for h in hw[:1])
+    d = os.path.join(root, ".mos/proc")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "cmdline"), "w") as f:
+        f.write(line + "\n")
+    return line
+
+
 # ---- selinuxfs ----------------------------------------------------------------
 SELINUXFS = "/sys/fs/selinux"
 
@@ -508,6 +569,8 @@ def main():
             print("apexes:", ", ".join(flatten_apexes(root, tmp)))
         print("relative symlinks:", relativize_symlinks(root))
     print("selinuxfs classes:", make_selinuxfs(root))
+    print("stand-ins:", ", ".join(install_standins(root)))
+    print("kernel command line:", write_cmdline(root))
 
     if a.only:
         if not a.out:
@@ -524,6 +587,7 @@ def main():
         shutil.copytree(os.path.join(root, SELINUXFS.lstrip("/")), os.path.join(out, SELINUXFS.lstrip("/")))
         for d in MINIMAL_DIRS:
             os.makedirs(os.path.join(out, d.lstrip("/")), exist_ok=True)
+        write_cmdline(out)
         print(f"minimal tree: {len(files)} files, {len(links)} symlinks -> {out}")
 
 

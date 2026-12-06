@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build a minimal guest tree from Google's Android 12 (API 31) emulator system
-# image (checksums from the SDK repository manifest): the programs the M1 and
-# M2 tests run, their libraries, the guest's dynamic linker and its selinuxfs
-# view.
+# image (checksums from the SDK repository manifest): the programs the M1, M2
+# and M2b tests run (M2b: init and what it runs before servicemanager), their
+# libraries, the guest's dynamic linker and its selinuxfs view.
 # Output: build/guest-<arch>.tar.gz (symlinks preserved).
 #
 #   ci/guest.sh x86_64|arm64 [WORKDIR]
@@ -27,6 +27,9 @@ python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" \
   --only /system/bin/toybox /system/bin/sh /system/bin/getprop \
          /apex/com.android.runtime/bin/linkerconfig \
          /system/bin/servicemanager /system/bin/service /system/lib64/libbinder_ndk.so \
+         /system/bin/init /system/bin/ueventd /system/bin/apexd /system/bin/toolbox \
+         /system/bin/bootstrap/linkerconfig /system/bin/boringssl_self_test64 \
+         /vendor/bin/boringssl_self_test64 \
   --out "$work/mini"
 rm -f "$work/$img_dir"
 tar -C "$work/mini" -czf "build/guest-$arch.tar.gz" .
