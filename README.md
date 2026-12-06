@@ -14,14 +14,17 @@ phone inside an ordinary app targeting SDK 37. **M2b phase 1 done**
 ([notes](docs/M2b.md), [results](docs/results/M2b.md)): Android 12's own
 `init` boots as the VM's first process, serves properties and starts
 `servicemanager`; other processes join the running VM like `adb shell`. In CI
-and on the phone inside an ordinary app targeting SDK 37.
-Next: M2b phase 2 (logd, vold, pid 1, on towards `zygote`).
+and on the phone inside an ordinary app targeting SDK 37. **M2b phase 2**:
+on the whole Android 12 image, the boot gets through zygote into
+`system_server`, which then waits for SurfaceFlinger (graphics).
+Next: M3 graphics.
 
 ## Run the tests on your phone (no PC needed)
 
-The kit runs the M1 test (real Android 12 programs from a guest tree), the
-M2 test (binder calls between guest processes) and the M2b test (the guest's
-own init boots) from Termux.
+The kit runs a 32-bit check (does the phone run 32-bit programs at all), the
+M1 test (real Android 12 programs from a guest tree), the M2 test (binder
+calls between guest processes) and the M2b test (the guest's own init
+boots) from Termux.
 
 1. In Termux (F-Droid/GitHub build): `termux-setup-storage`.
 2. On GitHub, open **Actions → ci → latest run on the `ccr-b1985c4b-nhun1l` branch → Artifacts** and

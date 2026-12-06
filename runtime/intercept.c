@@ -100,7 +100,8 @@ static const int trapped[] = {
   __NR_fchown, __NR_fgetxattr, __NR_fsetxattr, __NR_fremovexattr, __NR_mount,
   __NR_umount2, __NR_unshare, __NR_setns, __NR_bind, __NR_connect,
   __NR_getsockname, __NR_getpeername, __NR_accept, __NR_accept4,
-  __NR_setrlimit, __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
+  __NR_getrlimit, __NR_setrlimit, __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
+  __NR_getdents64, __NR_seccomp,
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -154,6 +155,12 @@ static const struct { const char *path; int ctx; } binder_dev[] = {
 // aborts if it reads nothing (servicemanager's getcon).
 static const char guest_secontext[] = "u:r:kernel:s0";
 #define SELINUXFS "/sys/fs/selinux"
+// The guest's own parts of /sys (files tools/mkguest.py writes): its
+// selinuxfs; the in-kernel low memory killer's parameters (with those
+// writable, lmkd takes its in-kernel path: it records the framework's
+// targets, as the memory pressure events it would otherwise need, PSI or
+// memcg, are closed to apps); an empty tracefs. See docs/M2b.md.
+static const char *const guest_sys[] = {SELINUXFS, "/sys/module/lowmemorykiller", "/sys/kernel/tracing"};
 #define SELINUX_MAGIC 0xf97cff8cUL
 
 static struct rt_guest G;
@@ -210,16 +217,20 @@ RT_NOSSP static const char *strip_lead(const char *p) {
   }
 }
 
-// "/proc/self/exe", "/proc/thread-self/exe" or "/proc/<our pid>/exe".
-RT_NOSSP static int is_proc_exe(const char *p) {
+RT_NOSSP static int seq(const char *a, const char *b);
+// "/proc/self/<f>", "/proc/thread-self/<f>" or "/proc/<our pid>/<f>", for a
+// file f that is the same for every thread of the process.
+RT_NOSSP static int is_proc_self(const char *p, const char *f) {
   if (!mequal(p, "/proc/", 6)) return 0;
   p += 6;
-  if (mequal(p, "self/exe", 9) || mequal(p, "thread-self/exe", 16)) return 1;
+  if (mequal(p, "self/", 5)) return seq(p + 5, f);
+  if (mequal(p, "thread-self/", 12)) return seq(p + 12, f);
   long pid = 0;
   if (*p < '0' || *p > '9') return 0;
   while (*p >= '0' && *p <= '9') pid = pid * 10 + (*p++ - '0');
-  return mequal(p, "/exe", 5) && pid == rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+  return *p == '/' && seq(p + 1, f) && pid == rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
 }
+RT_NOSSP static int is_proc_exe(const char *p) { return is_proc_self(p, "exe"); }
 
 RT_NOSSP static int seq(const char *a, const char *b) {
   while (*a && *a == *b) a++, b++;
@@ -308,7 +319,8 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
       if (has_prefix(p, host_dev[i])) return p;
     goto guest;
   }
-  if (has_prefix(p, SELINUXFS)) goto guest;
+  for (size_t i = 0; i < sizeof guest_sys / sizeof *guest_sys; i++)
+    if (has_prefix(p, guest_sys[i])) goto guest;
   for (size_t i = 0; i < sizeof host_prefixes / sizeof *host_prefixes; i++)
     if (has_prefix(p, host_prefixes[i])) return p;
 guest:;
@@ -426,6 +438,108 @@ RT_NOSSP static long sysctl_open(const char *path, long flags, long mode, char *
   return rt_syscall(__NR_openat, AT_FDCWD, (long)b, oflags & ~O_CREAT, mode, 0, 0);
 }
 
+// /proc/self/stat with field 28, startstack, the guest's: bionic finds the
+// main thread's stack by looking that address up in /proc/self/maps (and
+// takes RLIMIT_STACK as its size), and ART protects the stack's lowest page.
+// The kernel's value is the host's stack, which the guest never runs on.
+// Other fields are the kernel's. -ENOSYS: not this file.
+RT_NOSSP static long self_stat_open(const char *path, long flags) {
+  if (!rt_stack_start || !path || path[0] != '/' || (flags & O_ACCMODE) != O_RDONLY) return -ENOSYS;
+  path = strip_lead(path);
+  if (!is_proc_self(path, "stat")) return -ENOSYS;
+  char in[1024], out[1100];
+  long hfd = rt_syscall(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (hfd < 0) return hfd;
+  long n = rt_syscall(__NR_read, hfd, (long)in, sizeof in - 1, 0, 0, 0);
+  rt_syscall(__NR_close, hfd, 0, 0, 0, 0, 0);
+  if (n <= 0) return n < 0 ? n : -EIO;
+  in[n] = 0;
+  long i = n, o = 0;
+  while (i > 0 && in[i - 1] != ')') i--;  // comm may hold ')' and blanks: the last one ends it
+  if (!i) return -EIO;
+  mcopy(out, in, (size_t)i);
+  o = i;
+  // Fields after comm: " S ppid ...", startstack is the 26th of them.
+  for (int field = 2; i < n; ) {
+    if (in[i] == ' ') {
+      out[o++] = in[i++];
+      field++;
+      if (field == 28) {
+        char d[24];
+        int k = 0;
+        unsigned long v = rt_stack_start;
+        do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
+        while (k) out[o++] = d[--k];
+        while (i < n && in[i] != ' ') i++;
+      }
+      continue;
+    }
+    out[o++] = in[i++];
+  }
+  long cloexec = (flags & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0;
+  long fd = rt_syscall(__NR_memfd_create, (long)"stat", cloexec, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  rt_syscall(__NR_write, fd, (long)out, o, 0, 0, 0);
+  rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+  return fd;
+}
+
+// The runtime's fds are not the guest's: listings of /proc/<pid>/fd leave
+// them out. (zygote checks every fd it finds there before it forks, and
+// refuses a directory such as our root.) A cheap scan of the entries first:
+// the directory is looked at only if a name is a number in the range.
+#define DIRENT_RECLEN 16  // struct linux_dirent64: ino, off, reclen, type, name
+#define DIRENT_NAME 19
+RT_NOSSP static int rt_fd_name(const char *n) {
+  long v = 0;
+  if (*n < '0' || *n > '9') return 0;
+  while (*n >= '0' && *n <= '9' && v < 1L << 30) v = v * 10 + (*n++ - '0');
+  return !*n && v >= rt_fd_base && v < rt_fd_base + RT_FD_SPAN;
+}
+RT_NOSSP static int is_proc_fd_dir(long fd, char *b) {
+  char p[40] = "/proc/self/fd/", d[16];
+  int k = 0, i = 14;
+  unsigned long v = (unsigned long)fd;
+  do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
+  while (k) p[i++] = d[--k];
+  p[i] = 0;
+  long n = rt_syscall(__NR_readlinkat, AT_FDCWD, (long)p, (long)b, BUFSZ - 1, 0, 0);
+  if (n <= 0) return 0;
+  b[n] = 0;
+  const char *q = b;
+  if (!mequal(q, "/proc/", 6)) return 0;
+  q += 6;
+  for (int part = 0; part < 2; part++) {  // <pid>/ then maybe task/<tid>/
+    if (*q < '0' || *q > '9') return 0;
+    while (*q >= '0' && *q <= '9') q++;
+    if (seq(q, "/fd")) return 1;
+    if (part || !mequal(q, "/task/", 6)) return 0;
+    q += 6;
+  }
+  return 0;
+}
+RT_NOSSP static long getdents_call(long a[6], char *b) {
+  for (;;) {
+    long n = SYSCALL6(__NR_getdents64, a), off, o = 0, hit = 0;
+    if (n <= 0) return n;
+    char *d = (char *)a[1];
+    unsigned short len;
+    for (off = 0; off < n && !hit; off += len) {
+      mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
+      if (!len) return n;
+      hit = rt_fd_name(d + off + DIRENT_NAME);
+    }
+    if (!hit || !is_proc_fd_dir(a[0], b)) return n;
+    for (off = 0; off < n; off += len) {
+      mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
+      if (rt_fd_name(d + off + DIRENT_NAME)) continue;
+      if (o != off) mmove_down(d + o, d + off, len);
+      o += len;
+    }
+    if (o) return o;  // all of them ours: read on
+  }
+}
+
 // open/openat/creat: the emulated files first, then the mapped path. A
 // non-root guest process owns what it creates (owner.c).
 RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode, char *b) {
@@ -438,6 +552,8 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
     if (r != -ENOENT) return r;
   }
   long sc = sysctl_open(path, flags, mode, b);
+  if (sc != -ENOSYS) return sc;
+  sc = self_stat_open(path, flags);
   if (sc != -ENOSYS) return sc;
   if (is_kmsg(path) && (flags & O_ACCMODE) != O_RDONLY) {  // one record per write, as the kernel's
     flags |= O_APPEND | O_CREAT;
@@ -647,8 +763,8 @@ RT_NOSSP static long peer_opt(const long a[6]) {
 RT_NOSSP static long rlimit_call(long nr, long a[6], char *b) {
   int res_arg = nr == __NR_prlimit64 ? 1 : 0, lim_arg = res_arg + 1;
   if (nr == __NR_prlimit64 && a[0] && a[0] != rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0)) return SYSCALL6(nr, a);
-  if (!a[lim_arg]) return SYSCALL6(nr, a);
-  if (a[res_arg] == RLIMIT_NOFILE && rt_binder_ctl >= 0) {
+  long old_arg = nr == __NR_getrlimit ? 1 : nr == __NR_prlimit64 ? 3 : -1;
+  if (nr != __NR_getrlimit && a[lim_arg] && a[res_arg] == RLIMIT_NOFILE && rt_binder_ctl >= 0) {
     unsigned long lim[2], floor = (unsigned long)(rt_fd_base + RT_FD_SPAN);
     mcopy(lim, (const void *)a[lim_arg], sizeof lim);
     if (lim[0] < floor) lim[0] = floor;
@@ -657,7 +773,56 @@ RT_NOSSP static long rlimit_call(long nr, long a[6], char *b) {
     a[lim_arg] = (long)b;
   }
   long r = SYSCALL6(nr, a);
-  return r == -EPERM && rt_cred_capable(CAP_SYS_RESOURCE_) ? 0 : r;
+  if (r == -EPERM && nr != __NR_getrlimit && rt_cred_capable(CAP_SYS_RESOURCE_)) r = 0;
+  // The main thread's stack is RT_STACK_SIZE bytes (loader.c): bionic takes
+  // the soft RLIMIT_STACK as its size (see self_stat_open), so no more.
+  if (r == 0 && old_arg >= 0 && a[old_arg] && a[res_arg] == RLIMIT_STACK && rt_stack_start) {
+    unsigned long lim[2];
+    mcopy(lim, (const void *)a[old_arg], sizeof lim);
+    if (lim[0] > RT_STACK_SIZE) {
+      lim[0] = RT_STACK_SIZE;
+      mcopy((void *)a[old_arg], lim, sizeof lim);
+    }
+  }
+  return r;
+}
+
+// A filter the guest installs (minijail in the media daemons, zygote's for
+// every app it starts) applies to the runtime's calls too: the broker's
+// sockets, the emulated files. Each gets a prefix that lets calls from our
+// stub through, as our own filter does (the kernel runs every filter and
+// takes the strictest answer, so the guest's still decides for the guest's
+// own calls). Its traps with no data of their own are marked, so on_sigsys
+// tells them from the app's filter's and delivers them to the guest.
+#define RT_GUEST_TRAP 0x4d47
+#define GUEST_PREFIX 6
+RT_NOSSP static long guest_filter(long nr, long a[6]) {
+  if (nr == __NR_prctl ? a[1] != SECCOMP_MODE_FILTER : a[0] != SECCOMP_SET_MODE_FILTER) return SYSCALL6(nr, a);
+  struct sock_fprog in, out;
+  if (!a[2]) return -EFAULT;
+  mcopy(&in, (const void *)a[2], sizeof in);
+  if (!in.len || in.len > BPF_MAXINSNS - GUEST_PREFIX || !in.filter) return -EINVAL;
+  size_t size = ((size_t)in.len + GUEST_PREFIX) * sizeof(struct sock_filter);
+  long m = rt_syscall(__NR_mmap, 0, (long)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m < 0 && m > -4096) return m;
+  struct sock_filter *f = (struct sock_filter *)m;
+  uintptr_t s = (uintptr_t)rt_stub_start, e = (uintptr_t)rt_stub_end;
+  const uint16_t ld = BPF_LD | BPF_W | BPF_ABS;
+  f[0] = (struct sock_filter)BPF_STMT(ld, offsetof(struct seccomp_data, instruction_pointer) + 4);
+  f[1] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)((uint64_t)s >> 32), 0, 4);
+  f[2] = (struct sock_filter)BPF_STMT(ld, offsetof(struct seccomp_data, instruction_pointer));
+  f[3] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, (uint32_t)s, 0, 2);
+  f[4] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, (uint32_t)e, 1, 0);
+  f[5] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+  mcopy(f + GUEST_PREFIX, in.filter, (size_t)in.len * sizeof *f);
+  for (int i = GUEST_PREFIX; i < in.len + GUEST_PREFIX; i++)
+    if (f[i].code == (BPF_RET | BPF_K) && f[i].k == SECCOMP_RET_TRAP) f[i].k |= RT_GUEST_TRAP;
+  out.len = (unsigned short)(in.len + GUEST_PREFIX);
+  out.filter = f;
+  long b[6] = {a[0], a[1], (long)&out, a[3], a[4], a[5]};
+  long r = SYSCALL6(nr, b);
+  rt_syscall(__NR_munmap, m, (long)size, 0, 0, 0, 0);
+  return r;
 }
 
 #define NS_FLAGS (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | \
@@ -693,8 +858,11 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_setuid: case __NR_setgid: case __NR_setreuid: case __NR_setregid:
     case __NR_setresuid: case __NR_setresgid: case __NR_setgroups:
     case __NR_setfsuid: case __NR_setfsgid: case __NR_capget: case __NR_capset:
-    case __NR_prctl:  // the capability options only (see the filter)
+    case __NR_prctl:  // the capability options and PR_SET_SECCOMP (see the filter)
+      if (a[0] == PR_SET_SECCOMP) return guest_filter(nr, a);
       return rt_cred_call(nr, a);
+    case __NR_seccomp:
+      return guest_filter(nr, a);
     // fds in the runtime's range (the filter traps these calls only for them)
     case __NR_ioctl:
       return rt_binder_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
@@ -868,7 +1036,9 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_getsockopt:
       return peer_opt(a);
 
-    case __NR_setrlimit: case __NR_prlimit64:
+    case __NR_getdents64:
+      return getdents_call(a, b1);
+    case __NR_getrlimit: case __NR_setrlimit: case __NR_prlimit64:
       return rlimit_call(nr, a, b1);
     case __NR_setpriority: {
       long r = SYSCALL6(nr, a);
@@ -982,6 +1152,13 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
   }
   if (si->si_errno != RT_TRAP_DATA) {  // trapped by a filter that isn't ours
     rt_n_foreign++;
+    if (si->si_errno == RT_GUEST_TRAP) {  // the guest's own (guest_filter): as the kernel would
+      si->si_errno = 0;
+      forward_sigsys(sig, si, ucv);
+      return;
+    }
+    // The app's (the host's) filter: the guest made a call apps may not
+    // make, and gets an error rather than the app's death.
     SET_RET(uc, -ENOSYS);
     return;
   }
@@ -1068,9 +1245,10 @@ int rt_intercept_install(const struct rt_guest *g) {
   JEQ(__NR_clone, 0, 2);
   LD(ARG_LO(0));
   JSET(CLONE_VFORK | NS_FLAGS, TO_CHECK, TO_ALLOW);
-  // prctl(): the capability options (cred.c).
+  // prctl(): the capability options (cred.c), and installing a filter.
   static const uint32_t cap_prctls[] = {PR_GET_KEEPCAPS, PR_SET_KEEPCAPS, PR_CAPBSET_READ, PR_CAPBSET_DROP,
-                                        PR_GET_SECUREBITS, PR_SET_SECUREBITS, PR_CAP_AMBIENT};
+                                        PR_GET_SECUREBITS, PR_SET_SECUREBITS, PR_CAP_AMBIENT,
+                                        PR_SET_SECCOMP};  // and the guest's own filters
   int ncap = (int)(sizeof cap_prctls / sizeof *cap_prctls);
   JEQ(__NR_prctl, 0, ncap + 1);
   LD(ARG_LO(0));

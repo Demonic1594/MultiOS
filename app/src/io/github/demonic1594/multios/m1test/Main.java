@@ -128,6 +128,7 @@ public class Main extends Activity {
     line("  " + getPackageName() + " " + pi.versionName + ", targetSdk "
         + getApplicationInfo().targetSdkVersion + ", ABI " + Build.SUPPORTED_ABIS[0]);
     line("  mos-run " + mosRun);
+    check32(getApplicationInfo().nativeLibraryDir + "/libmos32.so");
 
     // Unpack the guest tree once per install or update.
     String stamp = pi.versionName + "/" + pi.lastUpdateTime;
@@ -177,6 +178,26 @@ public class Main extends Activity {
     writeText(new File(files, "test-out.txt"), all);
     line(saveToDownloads(all));
     writeText(done, Integer.toString(status));
+  }
+
+  /**
+   * Whether the device runs 32-bit programs: what Android says, then a static
+   * 32-bit program (lib/ABI/libmos32.so). Without a 32-bit mode in the CPU or
+   * the kernel, exec fails and a guest's 32-bit apps would need a translator.
+   */
+  private void check32(String mos32) {
+    line("== 32-bit ==");
+    line("  Android's 32-bit ABIs: " + (Build.SUPPORTED_32_BIT_ABIS.length == 0 ? "none"
+        : String.join(", ", Build.SUPPORTED_32_BIT_ABIS)));
+    try {
+      Process p = new ProcessBuilder(mos32).redirectErrorStream(true).start();
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      copy(p.getInputStream(), out);
+      int st = p.waitFor();
+      line("  " + out.toString("UTF-8").trim() + (st == 0 ? "" : " (exit status " + st + ")"));
+    } catch (Exception e) {
+      line("  32-bit programs do not run: " + e.getMessage());
+    }
   }
 
   /** Run a helper program; throw with its output if it fails. */

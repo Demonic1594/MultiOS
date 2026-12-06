@@ -1,16 +1,66 @@
 # M2b results: the guest's own init
 
 The test (`tests/m2b.sh`, with `mos-bindertest kernel` from
-`tests/bindertest.c`): first the kernel behaviour init relies on, as the
-runtime emulates it (11 checks). Then Android 12's own `init`
-(`second_stage`) boots as the VM's first process (`mos-run -b`), and
-processes that join the VM (`mos-run -a`) check what it did. Last, the VM
-is powered off. Guest: the minimal tree `ci/guest.sh` builds from Google's
-Android 12 emulator images (x86_64 `x86_64-31_r05`, arm64
-`arm64-v8a-31_r03`), now with init, its rc files and what it runs before
-`servicemanager`.
+`tests/bindertest.c`): first the kernel behaviour init and zygote rely on,
+as the runtime emulates it (14 checks since phase 2, 11 before). Then
+Android 12's own `init` (`second_stage`) boots as the VM's first process
+(`mos-run -b`), and processes that join the VM (`mos-run -a`) check what it
+did, HIDL included since phase 2. Last, the VM is powered off. Guest: the
+minimal tree `ci/guest.sh` builds from Google's Android 12 emulator images
+(x86_64 `x86_64-31_r05`, arm64 `arm64-v8a-31_r03`), with init, its rc
+files, what it runs before `servicemanager`, and `hwservicemanager` and
+`lshal`.
 
-## On the phone (SCG32, Android SDK 37, arm64): all 27 checks PASS
+## Phase 2
+
+### A full guest tree: the boot reaches system_server (development machine)
+
+The whole Android 12 x86_64 system image as the guest tree, as uid 10105
+(an app's uid range), `mos-run -b ... /system/bin/init second_stage`:
+
+- `system_server` started 1.75 s after the boot ("Entered the Android
+  system server!"), and its bootstrap services ran up to
+  `StartDisplayManager` within another 0.2 s: Watchdog, FileIntegrity,
+  Installer, PowerStats, Activity Manager, DataLoaderManager, Incremental,
+  Power Manager, Thermal Manager, Hint Manager, RecoverySystem, Lights,
+  Sidekick.
+- 64 services running, 46 binder services registered. Among them logd,
+  vold (`ro.crypto.state` = `unsupported`), lmkd ("Using in-kernel low
+  memory killer interface"), keystore2, netd, installd, statsd,
+  hwservicemanager and the HIDL HALs, mediaextractor, media.swcodec,
+  zygote and system_server.
+- Then `DisplayManagerService` waits for SurfaceFlinger, which aborts with
+  "no suitable EGLConfig found" (no GPU in the VM yet). The emulator's
+  hwcomposer, camera and sensors HALs fail on `/dev/goldfish_pipe`.
+  system_server's watchdog kills it after 60 s. That is M3.
+
+In order, what stopped the boot before (docs/M2b.md, "What it took"):
+vold on the image's fstab; HIDL calls failing without scatter-gather;
+apexd and bpfloader (init reboots when they fail); lmkd without memory
+pressure events; zygote's "Unable to create protected region in stack";
+zygote refusing the runtime's fd ("Unsupported st_mode for FD 1790: DIR");
+system_server waiting for `apexservice`; the media daemons' own seccomp
+filters ("Binder driver could not be opened"); fast message queues
+without ashmem ("mReadPtr is null"); the atrace HAL without tracefs.
+
+### The test: all 32 checks PASS (development machine)
+
+As uid 10105, M1 (23) and M2 (26) pass too. Boot to servicemanager: 260 ms.
+The new checks:
+
+```
+  [PASS] the main thread's stack, as ART finds and guards it: pthread_getattr_np 0: 0x7f7459f1a000 + 8192 KiB, here 0x7f745a7192e7; protect the lowest page 0/ok
+  [PASS] /proc/self/fd lists the guest's fds only: 6 fds listed
+  [PASS] a seccomp filter of the guest's own: it decides for the guest, not for the runtime: install 0/0; getppid trapped 1 (nr 110, data 0) -> 110; memfd_create -1/Permission denied; /proc/self/stat (the runtime's memfd) read
+  [PASS] init started hwservicemanager (init.svc.hwservicemanager)
+  [PASS] HIDL calls through hwservicemanager (lshal; scatter-gather buffers)
+```
+
+CI and the phone: pending (the next app build).
+
+## Phase 1
+
+### On the phone (SCG32, Android SDK 37, arm64): all 27 checks PASS
 
 The test app from CI (commit 1f5e832, `multios-app-android-arm64`),
 targetSdk 37, in `untrusted_app`, the domain MultiOS itself will run in.
@@ -62,7 +112,7 @@ RESULT: PASS - the guest's init boots and starts servicemanager
 
 (The `/proc/uptime` errors and the "0 ms" line are left out above.)
 
-## Development machine (x86_64 Linux, kernel 6.18): all 27 checks PASS
+### Development machine (x86_64 Linux, kernel 6.18): all 27 checks PASS
 
 As root, and as uid 10105 (an app's uid range: every file belongs to that
 uid, as in an app), with `mos-run` built against glibc and against bionic
@@ -135,15 +185,15 @@ Errors in the log that don't stop the boot, and why:
 - Missing files (`/vendor/default.prop`, `/odm/etc/init`, the VNDK lists
   linkerconfig reads): not in the minimal tree, or not in this image.
 
-## A full guest tree (development machine, experiment)
+### A full guest tree (development machine, experiment)
 
 With the whole Android 12 x86_64 system image as the guest tree (uid
 10105), init also started `logd` (its sockets with the owner and mode its
 rc file sets), `lmkd`, `hwservicemanager` and `qemu-props`. Then `vold`
-aborted, and init waited for `vdc checkpoint markBootAttempt`. That is
-phase 2 (docs/M2b.md, "Next").
+aborted, and init waited for `vdc checkpoint markBootAttempt` (phase 2
+took it from there, above).
 
-## CI (commit 1f5e832): all 27 checks PASS everywhere
+### CI (commit 1f5e832): all 27 checks PASS everywhere
 
 | Where | Result | Boot to servicemanager running |
 |---|---|---|
@@ -161,7 +211,8 @@ M1 (23) and M2 (26) pass in the same runs. M2's ping round trips: 54.6 /
   creates its sockets during the boot.
 - Inside the app, the boot passed, but the test's timer read `/proc/uptime`,
   which an app may not read ("Permission denied"), so it printed 0 ms. The
-  test now falls back to `date +%s%N` (Android's toybox supports `%N`).
+  test now falls back to `date +%s%N` (Android's toybox supports `%N`):
+  274 ms inside the app on the emulator in CI for commit 33ec59c.
 
 Inside the test app on the emulator, the domain MultiOS itself will run in:
 

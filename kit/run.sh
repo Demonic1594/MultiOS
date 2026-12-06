@@ -1,7 +1,8 @@
 #!/bin/sh
 # MultiOS phone kit: the milestone tests (M1: real Android 12 programs from a
 # guest tree through our userland loader; M2: binder between guest processes;
-# M2b: the guest's own init boots and starts servicemanager).
+# M2b: the guest's own init boots and starts servicemanager), after a check
+# of whether the phone runs 32-bit programs.
 # In Termux:
 #
 #   termux-setup-storage
@@ -10,9 +11,13 @@
 #
 # The output is also saved to Download/multios-out.txt for sharing.
 cd "$(dirname "$0")" || exit 1
-chmod 755 mos-run
+chmod 755 mos-run mos32
 rm -rf guest && mkdir guest && tar -xzf guest-arm64.tar.gz -C guest || exit 1
 tests() {
+  echo "== 32-bit =="
+  echo "  ABIs: $(getprop ro.product.cpu.abilist)"
+  echo "  $(./mos32 2>&1 || echo "32-bit programs do not run (exit status $?)")"
+  echo
   sh m1.sh ./mos-run ./guest
   m1=$?
   echo

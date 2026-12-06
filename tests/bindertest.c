@@ -7,7 +7,9 @@
 //   mos-bindertest creds         the guest's credentials (get/set*id); same output
 //   mos-bindertest kernel DIR    what init needs from the kernel, emulated:
 //                                capabilities, file owners, the signal mask, unix
-//                                socket names and peer credentials, mounts, tunables
+//                                socket names and peer credentials, mounts, tunables;
+//                                and what zygote needs: the main thread's stack, the
+//                                fds it may see, seccomp filters of its own
 //                                (DIR: a writable guest directory); same output
 //
 // The client checks: lookup through servicemanager, ping, a call with the
@@ -30,7 +32,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/mman.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/auxv.h>
@@ -486,6 +493,95 @@ static void peer_client(struct sockaddr_un *a, int ready) {
   _exit(0);
 }
 
+// ---- what zygote needs ------------------------------------------------------------
+// The main thread's stack as bionic finds it (/proc/self/stat's startstack,
+// /proc/self/maps, RLIMIT_STACK) and ART uses it: it protects the lowest page.
+static void main_stack(void) {
+  char d[256];
+  pthread_attr_t at;
+  void *base = NULL;
+  size_t size = 0;
+  int g = pthread_getattr_np(pthread_self(), &at);
+  if (!g) pthread_attr_getstack(&at, &base, &size), pthread_attr_destroy(&at);
+  char here;
+  uintptr_t h = (uintptr_t)&here, b = (uintptr_t)base;
+  long page = sysconf(_SC_PAGESIZE);
+  int prot = base ? mprotect(base, (size_t)page, PROT_NONE) : -1;
+  int prot_err = errno;
+  if (!prot) mprotect(base, (size_t)page, PROT_READ | PROT_WRITE);
+  snprintf(d, sizeof d, "pthread_getattr_np %d: %#lx + %zu KiB, here %#lx; protect the lowest page %d/%s", g,
+           (unsigned long)b, size >> 10, (unsigned long)h, prot, prot ? strerror(prot_err) : "ok");
+  result(!g && h > b && h < b + size && prot == 0, "the main thread's stack, as ART finds and guards it", d);
+}
+
+// zygote looks at every fd in /proc/self/fd before it forks, and refuses
+// what it can't reopen in the child (a directory, for one): the runtime's own
+// fds must not be there.
+static void own_fds(void) {
+  char d[256] = "";
+  DIR *dir = opendir("/proc/self/fd");
+  int n = 0, bad = 0;
+  struct dirent *e;
+  while (dir && (e = readdir(dir))) {
+    if (e->d_name[0] == '.') continue;
+    int fd = atoi(e->d_name);
+    struct stat st;
+    n++;
+    if (fd != dirfd(dir) && !fstat(fd, &st) && S_ISDIR(st.st_mode)) {
+      bad++;
+      snprintf(d + strlen(d), sizeof d - strlen(d), "%d is a directory; ", fd);
+    }
+  }
+  if (dir) closedir(dir);
+  snprintf(d + strlen(d), sizeof d - strlen(d), "%d fds listed", n);
+  result(dir && n >= 3 && !bad, "/proc/self/fd lists the guest's fds only", d);
+}
+
+// A filter of the guest's own (as minijail and zygote install): it decides
+// for the guest's calls (a trap reaches the guest's handler, an error comes
+// back), and the runtime's calls for the guest still work.
+static volatile int sys_trapped, sys_nr, sys_errno;
+static void on_sys(int sig, siginfo_t *si, void *uc) {
+  (void)sig, (void)uc;
+  sys_trapped++;
+  sys_nr = si->si_syscall;
+  sys_errno = si->si_errno;
+}
+static void guest_seccomp(void *arg) {
+  (void)arg;
+  char d[256];
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_sys;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSYS, &sa, NULL);
+  struct sock_filter f[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {(unsigned short)(sizeof f / sizeof *f), f};
+  int nnp = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  int in = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+  long pp = syscall(__NR_getppid);
+  errno = 0;
+  long mf = syscall(__NR_memfd_create, "x", 0);
+  int mf_err = errno;
+  // The runtime serves /proc/self/stat from a memfd of its own.
+  FILE *st = fopen("/proc/self/stat", "r");
+  char line[64] = "";
+  if (st) fgets(line, sizeof line, st), fclose(st);
+  snprintf(d, sizeof d, "install %d/%d; getppid trapped %d (nr %d, data %d) -> %ld; memfd_create %ld/%s; "
+           "/proc/self/stat (the runtime's memfd) %s", nnp, in, sys_trapped, sys_nr, sys_errno, pp, mf,
+           strerror(mf_err), st ? "read" : strerror(errno));
+  result(nnp == 0 && in == 0 && sys_trapped == 1 && sys_nr == __NR_getppid && sys_errno == 0 && mf == -1 &&
+             mf_err == EACCES && st && line[0],
+         "a seccomp filter of the guest's own: it decides for the guest, not for the runtime", d);
+}
+
 static int kernel(void) {
   char d[512], p1[256], p2[256], own[64], own2[64];
   uint64_t eff = caps(0), prm = caps(1), inh = caps(2);
@@ -589,6 +685,11 @@ static int kernel(void) {
   int sl = setxattr("/system/bin/sh", "security.selinux", "u:object_r:shell_exec:s0", 25, 0);
   snprintf(d, sizeof d, "getxattr %zd \"%s\", setxattr %d", ll, label, sl);
   result(ll > 0 && !strncmp(label, "u:object_r:", 11) && sl == 0, "files have SELinux labels", d);
+
+  // What zygote needs
+  main_stack();
+  own_fds();
+  in_child(guest_seccomp, NULL);
   return fails ? 1 : 0;
 }
 

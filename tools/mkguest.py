@@ -14,9 +14,10 @@ root instead of on the host.
       # need (DT_NEEDED closure), plus the files in MINIMAL_EXTRAS
 
 Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs),
-stand-ins for the two boot daemons whose work is done here or by the runtime
-(ueventd, apexd: install_standins), and the VM's kernel command line
-(.mos/proc/cmdline).
+stand-ins for the boot daemons whose work is done here or by the runtime, or
+that need what apps can't have (ueventd, apexd, bpfloader: install_standins),
+the VM's kernel command line (.mos/proc/cmdline) and the VM's configuration
+(vm_config: fstab, properties, low memory killer parameters).
 
 Stdlib only. Needs `debugfs` on PATH.
 """
@@ -51,9 +52,11 @@ MINIMAL_EXTRAS = (
     "/product/etc/init/*.rc", "/odm/etc/init/*.rc", "/vendor/etc/init/*.rc", "/vendor/etc/init/hw/*.rc",
     "/*/build.prop", "/*/etc/build.prop", "/*/default.prop", "/vendor/odm/etc/build.prop",
     "/system/etc/cgroups.json", "/system/etc/task_profiles.json", "/vendor/etc/fstab.*",
+    "/sys/module/lowmemorykiller/parameters/*",
+    "/*/etc/vintf/*.xml", "/*/etc/vintf/manifest/*.xml",  # the HALs a device has (lshal)
 )
 # Empty directories a minimal tree still needs.
-MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev")
+MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev", "/sys/kernel/tracing/events")
 
 
 # ---- image layout -----------------------------------------------------------
@@ -448,12 +451,23 @@ while :; do sleep 86400; done
 """,
     "/system/bin/apexd": """#!/system/bin/sh
 # MultiOS stand-in for apexd: the APEXes are already in /apex (flattened when
-# the guest tree was built), as apexd would mount them.
+# the guest tree was built), as apexd would mount them. It reports what init
+# waits for, in apexd's order: "activated" when started in post-fs-data, and
+# "ready" once init has run apexd-snapshotde, later in post-fs-data.
 case "$1" in
-  --*) exit 0 ;;
+  --snapshotde) setprop apexd.status ready ;;
+  --*) ;;
+  *) setprop apexd.status activated ;;
 esac
-setprop apexd.status activated
-setprop apexd.status ready
+exit 0
+""",
+    "/system/bin/bpfloader": """#!/system/bin/sh
+# MultiOS stand-in for bpfloader: an app may not load eBPF programs (the bpf
+# system call), and init reboots the device if bpfloader fails. It reports
+# what init and netd wait for; nothing is loaded, so traffic accounting and
+# the firewall bpfloader feeds aren't there.
+setprop bpf.progs_loaded 1
+exit 0
 """,
 }
 
@@ -482,6 +496,86 @@ def write_cmdline(root):
     with open(os.path.join(d, "cmdline"), "w") as f:
         f.write(line + "\n")
     return line
+
+
+# The VM's own configuration, where the image's is for a device with a kernel
+# and disks of its own.
+VM_FSTAB = """# MultiOS VM fstab. The guest tree is the VM's disk: system, vendor, product
+# and system_ext are in place (no logical partitions, no first-stage mounts),
+# and /data is the tree's data/ (the runtime makes mounts succeed and change
+# nothing). /data is listed unencrypted, as the VM's storage is the app's own
+# private storage.
+tmpfs  /data  tmpfs  nosuid,nodev,noatime  latemount
+"""
+VM_PROPS = {
+    # The APEXes are flattened into /apex (flatten_apexes): apexd has nothing to
+    # mount, and the framework reads /apex instead of asking apexd.
+    "ro.apex.updatable": "false",
+    # Shared memory (ashmem: fast message queues, SharedMemory, CursorWindow)
+    # from memfd, as libcutils does when asked: there is no /dev/ashmem.
+    "sys.use_memfd": "true",
+}
+VM_PROPS_FILE = "/system/build.prop"  # where VM_PROPS no image file sets go
+LMK_PARAMS = "/sys/module/lowmemorykiller/parameters"
+# The guest's tracefs: there, so what checks for it starts (the atrace HAL
+# aborts without it), and empty: no events, nothing traced.
+TRACEFS = "/sys/kernel/tracing"
+
+
+def vm_config(root):
+    """The VM fstab for every /vendor/etc/fstab.*, VM_PROPS (in the property
+    files that set them, or added to VM_PROPS_FILE; init.rc's later
+    sys.use_memfd too), writable in-kernel low
+    memory killer parameters (lmkd then records the framework's targets
+    instead of exiting for want of memory pressure events: docs/M2b.md) and
+    an empty tracefs. Idempotent."""
+    done = []
+    for path in sorted(glob.glob(os.path.join(root, "vendor/etc/fstab.*"))):
+        with open(path, "w") as f:
+            f.write(VM_FSTAB)
+        done.append("/" + os.path.relpath(path, root))
+    seen = set()
+    for path in sorted(glob.glob(os.path.join(root, "*/build.prop")) + glob.glob(os.path.join(root, "*/etc/build.prop"))
+                       + glob.glob(os.path.join(root, "*/default.prop"))):
+        with open(path) as f:
+            lines = f.read().split("\n")
+        changed = False
+        for i, line in enumerate(lines):
+            key = line.split("=", 1)[0].strip()
+            if key in VM_PROPS:
+                seen.add(key)
+                if line != f"{key}={VM_PROPS[key]}":
+                    lines[i] = f"{key}={VM_PROPS[key]}"
+                    changed = True
+        if changed:
+            with open(path, "w") as f:
+                f.write("\n".join(lines))
+            done.append("/" + os.path.relpath(path, root))
+    # init.rc turns memfd off again in post-fs-data (in case apps make ashmem
+    # ioctls themselves); in the VM, without /dev/ashmem, memfd is all there is.
+    rc = os.path.join(root, "system/etc/init/hw/init.rc")
+    if os.path.isfile(rc):
+        with open(rc) as f:
+            text = f.read()
+        new = re.sub(r"(?m)^(\s*setprop sys\.use_memfd )false$", r"\g<1>true", text)
+        if new != text:
+            with open(rc, "w") as f:
+                f.write(new)
+            done.append("/system/etc/init/hw/init.rc")
+    missing = [k for k in VM_PROPS if k not in seen]
+    if missing:
+        with open(os.path.join(root, VM_PROPS_FILE.lstrip("/")), "a") as f:
+            f.write("\n# MultiOS VM (tools/mkguest.py)\n" + "".join(f"{k}={VM_PROPS[k]}\n" for k in missing))
+        done.append(VM_PROPS_FILE)
+    lmk = os.path.join(root, LMK_PARAMS.lstrip("/"))
+    os.makedirs(lmk, exist_ok=True)
+    for name in ("minfree", "adj"):
+        if not os.path.exists(os.path.join(lmk, name)):
+            open(os.path.join(lmk, name), "w").close()
+    done.append(LMK_PARAMS)
+    os.makedirs(os.path.join(root, TRACEFS.lstrip("/"), "events"), exist_ok=True)
+    done.append(TRACEFS)
+    return done
 
 
 # ---- selinuxfs ----------------------------------------------------------------
@@ -571,6 +665,7 @@ def main():
     print("selinuxfs classes:", make_selinuxfs(root))
     print("stand-ins:", ", ".join(install_standins(root)))
     print("kernel command line:", write_cmdline(root))
+    print("VM configuration:", ", ".join(vm_config(root)))
 
     if a.only:
         if not a.out:

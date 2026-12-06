@@ -7,9 +7,10 @@
 // RELEASE/DECREFS handshake, handles allocated per process (0 = context
 // manager), transaction stacks for nested synchronous calls, one-way calls
 // queued per node, BR_SPAWN_LOOPER, death notifications, and failed/dead
-// replies when a process or thread goes away. Not done yet: scatter-gather
-// objects (BINDER_TYPE_PTR, BINDER_TYPE_FDA; HIDL needs them), security
-// contexts, priority inheritance, freezing, async space accounting.
+// replies when a process or thread goes away, and the scatter-gather objects
+// HIDL sends (BINDER_TYPE_PTR buffers with parent fixups, BINDER_TYPE_FDA fd
+// arrays). Not done yet: security contexts, priority inheritance, freezing,
+// async space accounting.
 //
 // It is one single-threaded event loop and never blocks: a guest thread that
 // waits for work is "parked" and answered when work arrives.
@@ -409,9 +410,11 @@ static int inc_ref_for_node(struct proc *p, struct node *n, int strong, struct t
 }
 
 // ---- buffers ------------------------------------------------------------------------
-static struct buffer *alloc_buffer(struct proc *p, size_t data_size, size_t offsets_size, int async) {
+static struct buffer *alloc_buffer(struct proc *p, size_t data_size, size_t offsets_size, size_t extra,
+                                   int async) {
   if (!p->area) return NULL;
-  size_t size = ALIGN8(data_size) + ALIGN8(offsets_size);
+  if (data_size > p->size || offsets_size > p->size || extra > p->size) return NULL;
+  size_t size = ALIGN8(data_size) + ALIGN8(offsets_size) + ALIGN8(extra);
   if (size < 8) size = 8;
   if (size > p->size) return NULL;
   size_t at = 0;
@@ -574,9 +577,41 @@ static int thread_error(struct thread *t, uint32_t cmd) {
 
 // Copy a transaction from the sender's staging area into the target's buffer
 // and translate the objects in it (binder_translate_binder/handle/fd).
+// The buffer object at index `idx` of the offsets array, if it is one of the
+// first `nvalid` objects (binder_validate_ptr).
+static struct binder_buffer_object *valid_ptr(struct proc *tp, struct buffer *b, size_t idx, size_t nvalid) {
+  if (idx >= nvalid) return NULL;
+  uint64_t off = boffsets(tp, b)[idx];
+  if (off + sizeof(struct binder_buffer_object) > b->data_size) return NULL;
+  struct binder_buffer_object *bp = (struct binder_buffer_object *)(bdata(tp, b) + off);
+  return bp->hdr.type == BINDER_TYPE_PTR ? bp : NULL;
+}
+
+// binder_validate_fixup: a fixup may only go into the buffer last fixed up or
+// one of its ancestors, and fixups in one buffer must come in increasing order.
+static int valid_fixup(struct proc *tp, struct buffer *b, struct binder_buffer_object *parent,
+                       uint64_t fixup_offset, uint64_t *last_obj_off, uint64_t *last_min) {
+  if (!*last_obj_off) return 0;  // nothing fixed up yet: no buffer to fix
+  uint64_t parent_off = (uint64_t)((char *)parent - bdata(tp, b));
+  uint64_t obj_off = *last_obj_off, min = *last_min;
+  while (obj_off != parent_off) {
+    struct binder_buffer_object *o = (struct binder_buffer_object *)(bdata(tp, b) + obj_off);
+    if (!(o->flags & BINDER_BUFFER_FLAG_HAS_PARENT)) return 0;
+    size_t n = b->offsets_size / sizeof(uint64_t);
+    if (o->parent >= n) return 0;
+    min = o->parent_offset + sizeof(uint64_t);
+    obj_off = boffsets(tp, b)[o->parent];
+    if (obj_off + sizeof *o > b->data_size) return 0;
+  }
+  return fixup_offset >= min;
+}
+
+// Copy a transaction from the sender's staging area into the target's buffer
+// and translate the objects in it (binder_translate_binder/handle/fd/fd_array,
+// buffer objects with binder_fixup_parent).
 static int fill_buffer(struct thread *th, struct proc *tp, struct transaction *t, struct buffer *b,
-                       const struct binder_transaction_data *tr, const int *fds, int nfds, int *fdi,
-                       size_t *failed_at) {
+                       const struct binder_transaction_data *tr, size_t extra, const int *fds, int nfds,
+                       int *fdi, size_t *failed_at) {
   struct proc *p = th->proc;
   uint64_t doff = tr->data.ptr.buffer, ooff = tr->data.ptr.offsets;
   if (doff + tr->data_size > MB_STAGE_SIZE || ooff + tr->offsets_size > MB_STAGE_SIZE) return BR_FAILED_REPLY;
@@ -584,6 +619,8 @@ static int fill_buffer(struct thread *th, struct proc *tp, struct transaction *t
   memcpy(boffsets(tp, b), th->stage + ooff, tr->offsets_size);
   uint64_t *offs = boffsets(tp, b);
   size_t n = tr->offsets_size / sizeof(uint64_t), min_off = 0;
+  size_t sg_off = ALIGN8(tr->data_size) + ALIGN8(tr->offsets_size), sg_end = sg_off + ALIGN8(extra);
+  uint64_t last_fixup_obj = 0, last_fixup_min = 0;
   for (size_t i = 0; i < n; i++) {
     *failed_at = i * sizeof(uint64_t);
     uint64_t off = offs[i];
@@ -648,6 +685,60 @@ static int fill_buffer(struct thread *th, struct proc *tp, struct transaction *t
         min_off = off + sizeof *fo;
         break;
       }
+      case BINDER_TYPE_PTR: {  // a buffer: copied into the receiver's scatter-gather area
+        struct binder_buffer_object *bp = (struct binder_buffer_object *)fp;
+        if (off + sizeof *bp > tr->data_size) return BR_FAILED_REPLY;
+        uint64_t src = bp->buffer, len = bp->length;
+        if (len > sg_end - sg_off || ALIGN8(len) > sg_end - sg_off || src > MB_STAGE_SIZE ||
+            len > MB_STAGE_SIZE - src) {
+          LOG("%d: bad buffer object (%llu bytes)", p->pid, (unsigned long long)len);
+          return BR_FAILED_REPLY;
+        }
+        memcpy(tp->area + b->off + sg_off, th->stage + src, len);
+        bp->buffer = tp->ubase + b->off + sg_off;
+        sg_off += ALIGN8(len);
+        if (bp->flags & BINDER_BUFFER_FLAG_HAS_PARENT) {  // binder_fixup_parent
+          struct binder_buffer_object *parent = valid_ptr(tp, b, bp->parent, i);
+          if (!parent || !valid_fixup(tp, b, parent, bp->parent_offset, &last_fixup_obj, &last_fixup_min) ||
+              parent->length < sizeof(uint64_t) || bp->parent_offset > parent->length - sizeof(uint64_t)) {
+            LOG("%d: bad buffer object parent", p->pid);
+            return BR_FAILED_REPLY;
+          }
+          uint64_t at = parent->buffer - tp->ubase + bp->parent_offset;
+          memcpy(tp->area + at, &bp->buffer, sizeof bp->buffer);
+        }
+        last_fixup_obj = off;
+        last_fixup_min = 0;
+        min_off = off + sizeof *bp;
+        break;
+      }
+      case BINDER_TYPE_FDA: {  // fds inside a buffer: the receiver writes its numbers there
+        struct binder_fd_array_object *fda = (struct binder_fd_array_object *)fp;
+        if (off + sizeof *fda > tr->data_size) return BR_FAILED_REPLY;
+        struct binder_buffer_object *parent = valid_ptr(tp, b, fda->parent, i);
+        uint64_t bytes = fda->num_fds * (uint64_t)sizeof(uint32_t);
+        if (!parent || fda->num_fds > MB_MAX_FDS || fda->parent_offset > parent->length ||
+            bytes > parent->length - fda->parent_offset ||
+            !valid_fixup(tp, b, parent, fda->parent_offset, &last_fixup_obj, &last_fixup_min)) {
+          LOG("%d: bad fd array object", p->pid);
+          return BR_FAILED_REPLY;
+        }
+        uint64_t at = parent->buffer - tp->ubase + fda->parent_offset;
+        if (at % sizeof(uint32_t)) return BR_FAILED_REPLY;
+        for (uint64_t k = 0; k < fda->num_fds; k++) {
+          if (*fdi >= nfds || t->nfds >= MB_MAX_FDS) return BR_FAILED_REPLY;
+          uint32_t none = (uint32_t)-1;
+          t->fds[t->nfds] = fds[*fdi];
+          t->fd_offs[t->nfds] = at + k * sizeof(uint32_t);
+          memcpy(tp->area + at + k * sizeof(uint32_t), &none, sizeof none);
+          t->nfds++;
+          (*fdi)++;
+        }
+        last_fixup_obj = (uint64_t)((char *)parent - bdata(tp, b));
+        last_fixup_min = fda->parent_offset + bytes;
+        min_off = off + sizeof *fda;
+        break;
+      }
       default:
         LOG("%d: unsupported object type %#x", p->pid, fp->hdr.type);
         return BR_FAILED_REPLY;
@@ -658,8 +749,8 @@ static int fill_buffer(struct thread *th, struct proc *tp, struct transaction *t
 }
 
 // binder_transaction
-static void transaction(struct thread *th, const struct binder_transaction_data *tr, int reply,
-                        const int *fds, int nfds, int *fdi) {
+static void transaction(struct thread *th, const struct binder_transaction_data *tr, size_t extra,
+                        int reply, const int *fds, int nfds, int *fdi) {
   struct proc *p = th->proc, *tp = NULL;
   struct thread *target_thread = NULL;
   struct node *target_node = NULL;
@@ -728,7 +819,7 @@ static void transaction(struct thread *th, const struct binder_transaction_data 
   t->flags = tr->flags;
 
   if (tr->offsets_size % sizeof(uint64_t)) goto fail_t;
-  t->buffer = alloc_buffer(tp, tr->data_size, tr->offsets_size, !reply && (tr->flags & TF_ONE_WAY));
+  t->buffer = alloc_buffer(tp, tr->data_size, tr->offsets_size, extra, !reply && (tr->flags & TF_ONE_WAY));
   if (!t->buffer) {
     LOG("%d: no buffer space in %d for %llu bytes", p->pid, tp->pid, (unsigned long long)tr->data_size);
     goto fail_t;
@@ -739,7 +830,7 @@ static void transaction(struct thread *th, const struct binder_transaction_data 
     t->buffer->target_node = target_node;
   }
   size_t failed_at = 0;
-  uint32_t e = fill_buffer(th, tp, t, t->buffer, tr, fds, nfds, fdi, &failed_at);
+  uint32_t e = fill_buffer(th, tp, t, t->buffer, tr, extra, fds, nfds, fdi, &failed_at);
   if (e) {
     struct buffer *b = t->buffer;
     t->buffer = NULL;
@@ -904,8 +995,10 @@ static size_t thread_write(struct thread *th, const char *s, size_t len, const i
       case BC_TRANSACTION_SG:
       case BC_REPLY_SG: {
         struct binder_transaction_data tr;
+        uint64_t extra = 0;  // the _SG variants: binder_transaction_data_sg.buffers_size
         memcpy(&tr, arg, sizeof tr);
-        transaction(th, &tr, cmd == BC_REPLY || cmd == BC_REPLY_SG, fds, nfds, &fdi);
+        if (cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG) memcpy(&extra, (const char *)arg + sizeof tr, 8);
+        transaction(th, &tr, extra, cmd == BC_REPLY || cmd == BC_REPLY_SG, fds, nfds, &fdi);
         break;
       }
       case BC_REGISTER_LOOPER:

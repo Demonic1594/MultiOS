@@ -2,11 +2,13 @@
 # MultiOS milestone 2b check: the guest's own init boots in the runtime. Run
 # as the VM's init (mos-run -b), Android 12's init (second stage) builds the
 # property area, serves properties and starts its core services,
-# servicemanager among them; processes that join the VM (mos-run -a, like
-# `adb shell`) see its properties and its servicemanager. Before that, the
-# kernel behaviour init relies on, as the runtime emulates it for the guest:
-# capabilities, file owners, the signal mask, unix socket names and peer
-# credentials, mounts, kernel tunables, file labels (mos-bindertest kernel).
+# servicemanager and hwservicemanager among them; processes that join the VM
+# (mos-run -a, like `adb shell`) see its properties, its servicemanager and
+# HIDL services. Before that, the kernel behaviour init and zygote rely on,
+# as the runtime emulates it for the guest: capabilities, file owners, the
+# signal mask, unix socket names and peer credentials, mounts, kernel
+# tunables, file labels, the main thread's stack, the fds a process sees,
+# seccomp filters of its own (mos-bindertest kernel).
 #
 #   sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
 #
@@ -44,7 +46,7 @@ want: $3"; fi
 # Processes of a VM running in this tree (they all carry mos-run's arguments).
 vm_procs() {
   for f in /proc/[0-9]*/cmdline; do
-    tr '\0' ' ' <"$f" 2>/dev/null | grep -qF -- "-r $G " && echo "${f#/proc/}"
+    { tr '\0' ' ' <"$f"; } 2>/dev/null | grep -qF -- "-r $G " && echo "${f#/proc/}"  # may have exited
   done | sed 's|/cmdline||'
 }
 now_ms() {  # from /proc/uptime ("12345.67 ..."); apps may not read it
@@ -82,7 +84,7 @@ echo "== What init needs from the kernel =="
 kernel=$(guest /data/local/tmp/mos-bindertest kernel /data/local/tmp; echo "== exit $?")
 printf '%s\n' "$kernel" | grep -E '^  \[(PASS|FAIL)\]'
 fails=$((fails + $(printf '%s\n' "$kernel" | grep -c '^  \[FAIL\]')))
-if [ "$(printf '%s\n' "$kernel" | grep -c '^  \[PASS\]')" -lt 11 ] || ! printf '%s\n' "$kernel" | grep -qx '== exit 0'; then
+if [ "$(printf '%s\n' "$kernel" | grep -c '^  \[PASS\]')" -lt 14 ] || ! printf '%s\n' "$kernel" | grep -qx '== exit 0'; then
   fail "kernel checks ran and exited 0" "$kernel"
 fi
 
@@ -124,6 +126,16 @@ list=$(vm /system/bin/service list)
 check "servicemanager, started by init, answers a process that joined the VM" "$list" \
   -F 'manager: [android.os.IServiceManager]'
 check "a process that joins the VM is root in the guest" "$(vm /system/bin/id)" "^uid=0(root)"
+i=0 state=
+while [ $i -lt 80 ]; do  # 20 s
+  state=$(vm /system/bin/getprop init.svc.hwservicemanager)
+  [ "$state" = running ] && break
+  sleep 0.25
+  i=$((i + 1))
+done
+same "init started hwservicemanager (init.svc.hwservicemanager)" "$state" "running"
+check "HIDL calls through hwservicemanager (lshal; scatter-gather buffers)" \
+  "$(vm /system/bin/lshal --neat -i 2>&1)" -F 'android.hidl.manager@1.2::IServiceManager/default'
 
 echo "== Power off =="
 kill $boot 2>/dev/null

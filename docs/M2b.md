@@ -8,8 +8,11 @@ is one of them. Other processes can join the running VM, as `adb shell`
 joins a device: they see its properties and reach its servicemanager.
 Stopping `mos-run` stops every process of the VM.
 
-**Phase 2: next.** logd's kernel log, vold (or a stand-in) and `vdc`, pid 1,
-and the rest of the boot up to `zygote`. See "Next" at the end.
+**Phase 2: done.** On the whole Android 12 system image, the boot gets
+through logd, vold, lmkd, keystore2, netd, the HIDL HALs, zygote and into
+`system_server`, which starts its bootstrap services (Activity Manager,
+Power Manager and others) up to `DisplayManagerService`. There it waits for
+SurfaceFlinger, which needs a GPU: that is M3. See "Phase 2" below.
 
 Results: [results/M2b.md](results/M2b.md). Test:
 [`tests/m2b.sh`](../tests/m2b.sh), with the kernel checks in
@@ -38,11 +41,8 @@ kill %1                                                # power off
 takes about 260 ms on the development machine (the minimal tree; see the
 results).
 
-On a full guest tree (the whole Android 12 system image), init goes
-further: it also starts `logd` (with its sockets as init's rc files
-describe them), `lmkd`, `hwservicemanager` and the emulator's
-`qemu-props`. Then `vold` aborts, and init waits for `vdc checkpoint
-markBootAttempt`. That is phase 2.
+On a full guest tree (the whole Android 12 system image), the boot goes on
+to `system_server` (phase 2, below).
 
 ## Prior art, and what we took from it
 
@@ -226,24 +226,132 @@ runtime answers as a kernel that said yes would, without changing anything:
 
 ### Stand-ins
 
-`tools/mkguest.py` replaces two programs in the guest tree with shell scripts:
+`tools/mkguest.py` replaces three programs in the guest tree with shell scripts:
 
 - **`ueventd`** sets `ro.cold_boot_done`, which init waits for, then
   sleeps. Init restarts it if it exits.
 - **`apexd`** activates nothing, because the APEXes are already in `/apex`.
-  For `apexd-bootstrap` and its other one-shot modes it exits 0. Init
-  reboots the device if `apexd-bootstrap` fails. As the main service, it
-  sets `apexd.status` to `activated` and then `ready`.
+  This is what apexd itself does on a device whose APEXes aren't
+  updatable (`ro.apex.updatable=false`, which the VM sets: phase 2). For
+  `apexd-bootstrap` and its other one-shot modes it exits 0. Init reboots
+  the device if `apexd-bootstrap` fails. As the main service it sets
+  `apexd.status` to `activated`, and to `ready` when init runs it with
+  `--snapshotde`, in that order.
+- **`bpfloader`** (phase 2) sets `bpf.progs_loaded`. An app may not load
+  eBPF programs, and init reboots the device if bpfloader fails.
 
 `ci/guest.sh` adds init, its rc files and the programs it runs before
 `servicemanager` to the minimal guest tree the tests use.
 
+## Phase 2: on to system_server
+
+### What runs
+
+On the full guest tree (all of Android 12's system, vendor, product and
+system_ext partitions, built by `tools/mkguest.py` without `--only`), as an
+ordinary uid:
+
+```
+mos-run -b -r FULL /system/bin/init second_stage &
+mos-run -a -r FULL /system/bin/logcat -d -s SystemServer   # Entered the Android system server!
+mos-run -a -r FULL /system/bin/service list                # 46 services
+```
+
+`system_server` starts about 1.7 s after the boot on the development
+machine. 64 services are running at that point, among them `logd`, `vold`
+(with the VM's fstab, `ro.crypto.state` is `unsupported`), `lmkd`,
+`keystore2`, `netd`, `installd`, `statsd`, `hwservicemanager` and the
+HIDL HALs (keymaster, gatekeeper, health, power, audio and others),
+`mediaextractor`, `media.swcodec`, `zygote` and `system_server`.
+
+It stops at `DisplayManagerService`, which asks SurfaceFlinger for the
+display's color spaces. SurfaceFlinger aborts ("no suitable EGLConfig
+found"), as do the emulator's hwcomposer, camera and sensors HALs: they
+reach the emulator's host through `/dev/goldfish_pipe`, which a VM in an
+app doesn't have. After 60 s system_server's watchdog kills it. This is
+where M3 starts: the VM's own graphics stack and HALs in place of the
+emulator's.
+
+### Prior art, and what we took from it
+
+| Problem | Others | What we did |
+|---|---|---|
+| HIDL (scatter-gather buffers) | The kernel's binder driver (`drivers/android/binder.c`): `BINDER_TYPE_PTR` buffers are copied after the data and offsets, and the parent's pointer is fixed up. Wayondroid's broker: no HIDL | Ported the kernel's rules (`binder_validate_ptr`, `binder_validate_fixup`, the parent fix-up, fd arrays) to our broker and the guest side |
+| lmkd | Redroid, Waydroid and Anbox run on a real kernel with PSI or memcg, so lmkd works as on a phone. Wayondroid: an lmkd shim | lmkd's own fallback, the in-kernel low memory killer interface (below) |
+| vold | Wayondroid: a vold shim | The real vold, with the VM's fstab |
+| APEX | Devices with flattened APEXes set `ro.apex.updatable=false`; the framework then reads `/apex` instead of asking apexd | The same: mkguest flattens the APEXes and sets the property |
+| ashmem | Android's libcutils uses memfd when `sys.use_memfd` is true (off by default in 12) | Turned on: the VM has no `/dev/ashmem` |
+| A process's own seccomp filter | gVisor runs an application's filters in its own kernel (the Sentry), so they never apply to gVisor's calls. A runtime in the same process can't do that | A prefix on the guest's filter that exempts the runtime's own calls (below) |
+
+### What it took
+
+- **Binder scatter-gather** (`runtime/binderd.c`, `runtime/binder.c`):
+  `BC_TRANSACTION_SG` and `BC_REPLY_SG` with `BINDER_TYPE_PTR` and
+  `BINDER_TYPE_FDA` objects, which every HIDL call uses. The sender copies
+  each buffer into the staging memfd. The broker checks each object as the
+  kernel does, copies the buffers into the receiver's area after the data
+  and offsets, and fixes up the parent's pointer. File descriptors in an
+  fd array travel with the transaction's others. `lshal` lists the HIDL
+  services through `hwservicemanager`.
+- **The VM's configuration** (`vm_config` in `tools/mkguest.py`): the VM
+  fstab (no logical partitions or first-stage mounts, `/data` unencrypted:
+  vold no longer aborts); `ro.apex.updatable=false`; `sys.use_memfd=true`,
+  also in init.rc's post-fs-data, which turns it off (without it, fast
+  message queues fail with "mReadPtr is null" and the sensors and audio
+  HALs abort); the low memory killer's parameter files; an empty tracefs
+  (the atrace HAL aborts without one).
+- **lmkd**: it needs memory pressure events (PSI or memcg), which apps
+  can't have, and exits; init reboots the device since lmkd is critical.
+  When `/sys/module/lowmemorykiller/parameters/minfree` is writable, lmkd
+  takes the path for kernels with the old in-kernel low memory killer
+  instead: it records the framework's targets and kills nothing itself.
+  The VM provides those files. Android's own limits on cached processes
+  still apply, but nothing in the VM reacts to memory pressure yet.
+- **ART's main-thread stack** (`runtime/loader.c`, `runtime/intercept.c`).
+  bionic finds the main thread's stack from `/proc/self/stat`'s
+  `startstack`, `/proc/self/maps` and `RLIMIT_STACK`, and ART protects its
+  lowest page. Zygote aborted ("Unable to create protected region in
+  stack"), because the kernel's `startstack` is the host's stack, not the
+  8 MiB stack our loader gives the guest. The runtime now reports the
+  guest's stack in `/proc/self/stat` and an `RLIMIT_STACK` no larger.
+- **The runtime's fds** are left out of `/proc/<pid>/fd` listings
+  (`getdents64`). Before it forks, zygote checks every fd it finds there
+  and refused our root directory fd.
+- **Guest seccomp filters.** The media daemons (minijail), and zygote for
+  every app, install filters of their own, and the kernel applies them to
+  the runtime's calls too. The binder broker's sockets were refused, so
+  "Binder driver could not be opened". Each guest filter now gets a
+  six-instruction prefix that allows calls from the runtime's stub, as our
+  own filter does. The guest's filter still decides for the guest's own
+  calls, since the kernel takes the strictest answer of all filters. Its
+  traps go to the guest's SIGSYS handler, as they would without us. The
+  app's own filter's traps still return `ENOSYS`.
+
+`tests/m2b.sh` covers the stack, the fd listing, a guest seccomp filter and
+HIDL (`hwservicemanager` and `lshal` are in the minimal tree now). The
+full-tree boot is a manual experiment for now: the tree is about 3 GB.
+
 ## Not done yet (known gaps)
 
-- **pid 1.** Init isn't pid 1, and `/proc/1` is the host's. libprocessgroup
-  sets up cgroups only from pid 1 and skips them (the guest has none
-  anyway). `/proc/1/oom_score_adj` fails. Needs pid virtualization.
-- **`/proc/<pid>/status`** shows host uids and gids.
+- **cgroups and pid 1.** libprocessgroup sets up cgroups only from pid 1,
+  and init isn't pid 1, so there are none (`createProcessGroup ...
+  Permission denied`). Init stops and restarts services by killing their
+  cgroup. Without one, a restart never kills the old process: when
+  SurfaceFlinger crashes, init's `onrestart restart zygote` leaves zygote
+  "stopping". `/proc/1` is the host's, too. Needs pid 1 for init (getpid,
+  the cached tid, the pid-taking calls) and a VM view of the cgroup files.
+- **Memory pressure.** lmkd kills nothing (see lmkd above). Many VMs on
+  one phone will need a VM-level memory budget.
+- **ashmem ioctls.** With memfd in place of ashmem, code that makes ashmem
+  ioctls itself, not through libcutils, fails (why Android 12 keeps memfd
+  off).
+- **Guest seccomp filters** can't refuse a call that the runtime traps and
+  carries out itself (an `open`, say): our trap comes first. Their kills
+  and traps on other calls work as on a kernel.
+- **`/proc/<pid>/cmdline`, `/proc/mounts`** are the host's (they show the
+  launcher's path and the host's mounts). `/proc/<pid>/status` shows host
+  uids and gids.
+- **netd** runs without eBPF (no traffic accounting or firewall).
 - **SELinux.** There is one label for every file and one context for
   every process, so services can't tell callers apart by context.
 - **Sockets.** `recvmsg` and `recvfrom` don't map addresses back, and
@@ -252,7 +360,7 @@ runtime answers as a kernel that said yes would, without changing anything:
   are shared between VMs on the same phone.
 - **Owners.** The guest's root gets no DAC override: the app owns every
   file, so modes alone decide access. A user's file with mode 600 is
-  still readable by other guest uids.
+  still readable by other guest uids. Path-based `setxattr` isn't emulated.
 - **Leaks.** The guest can see `/.mos`, and the kernel log grows without
   bound.
 - **Peer credentials** can be stale for a process whose parent changed
@@ -261,13 +369,12 @@ runtime answers as a kernel that said yes would, without changing anything:
   process is killed with it (`PR_SET_PDEATHSIG`). Its children are
   orphaned to the host.
 
-## Next (phase 2)
+## Next
 
-- **logd**: serve `/proc/kmsg` from `.mos/kmsg`, translate
-  `SCM_CREDENTIALS`, and check that `logcat` reads guest logs.
-- **vold and `vdc`**: a stand-in (as Wayondroid has) or enough of the
-  kernel for the real vold. Init waits on `vdc checkpoint
-  markBootAttempt` before it goes on.
-- **pid 1** for init (the guest's pid view), then `/proc/<pid>/status`.
-- Then the boot up to `zygote` and `system_server`, which needs binder
-  scatter-gather objects for HIDL (M2a's gaps) and leads into M3 graphics.
+- **M3, graphics:** SurfaceFlinger with a GPU (gralloc, hwcomposer and EGL
+  for the VM, in place of the emulator's goldfish ones), so
+  `DisplayManagerService` gets its display and the boot goes on.
+- pid 1 and the VM's cgroups (above), so init can stop and restart
+  services.
+- 32-bit: the test app and kit now report whether the phone runs 32-bit
+  programs at all (`tests/mos32.c`). The guest is 64-bit only for now.

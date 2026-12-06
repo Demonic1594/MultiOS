@@ -130,6 +130,11 @@ long rt_load_elf(const char *host_path, struct rt_image *out, char *err, size_t 
 
 // Build a fresh initial stack (argc, argv, envp, auxv) as the kernel would for
 // exe (+ interp when it is dynamic). Returns the initial stack pointer.
+// The guest's main stack: RT_STACK_SIZE bytes from rt_build_stack, which
+// sets rt_stack_start (intercept.c reports it in /proc/self/stat, and
+// RLIMIT_STACK no larger, for bionic's view of the main thread's stack).
+#define RT_STACK_SIZE (8UL << 20)
+extern unsigned long rt_stack_start;
 void *rt_build_stack(const struct rt_image *exe, const struct rt_image *interp,
                      char *const argv[], char *const envp[], const char *execfn,
                      char *err, size_t errcap);

@@ -55,8 +55,8 @@ Full design: `docs/DESIGN.md`.
     set*id (euid 0 = CAP_SETUID/SETGID). Binder reports the virtual euid. The
     app run needed this: with the app's real uid, servicemanager refused to
     register itself.
-  - Gaps that matter next: no `BINDER_TYPE_PTR`/`FDA` (HIDL, needed for
-    HALs in M3), no `BR_TRANSACTION_SEC_CTX`.
+  - `BINDER_TYPE_PTR`/`FDA` (scatter-gather, HIDL) added in M2b phase 2.
+    Still missing: `BR_TRANSACTION_SEC_CTX`.
 - **M2b phase 1 (the guest's own init): DONE.** All 27 checks pass on the
   phone (SCG32, SDK 37) inside the test app (`untrusted_app`), and in CI
   (x86_64 and ARM64 Linux, the emulator from `adb shell` and inside the
@@ -89,18 +89,37 @@ Full design: `docs/DESIGN.md`.
     `uc_sigmask`. Init hung on SIGCHLD without it.
   - mkguest replaces ueventd and apexd with shell stand-ins (no uevents,
     APEXes already flattened).
-  - On a full tree, init gets past servicemanager to logd, lmkd,
-    hwservicemanager; vold aborts and init waits for `vdc`.
+- **M2b phase 2 (on to system_server): DONE on the development machine;
+  CI and phone pending.** On the full Android 12 image (uid 10105), the
+  boot reaches `system_server` in 1.75 s; it runs its bootstrap services up
+  to `DisplayManagerService`, which waits for SurfaceFlinger (no GPU: M3).
+  64 services run, logd, vold, lmkd, keystore2, netd, the HIDL HALs and
+  zygote among them. What it took (`docs/M2b.md`, "Phase 2"):
+  - binder scatter-gather (`BINDER_TYPE_PTR`, `FDA`), ported from the
+    kernel's rules: HIDL works (`lshal`);
+  - `vm_config` in mkguest: VM fstab (vold), `ro.apex.updatable=false`,
+    `sys.use_memfd=true` (also in init.rc's post-fs-data), the in-kernel
+    LMK parameter files (lmkd's fallback path), an empty tracefs;
+    a bpfloader stand-in;
+  - `/proc/self/stat` startstack + `RLIMIT_STACK` for the guest's 8 MiB
+    stack (ART's stack guard), runtime fds hidden from `/proc/<pid>/fd`
+    (zygote's fd check), guest seccomp filters wrapped with a prefix that
+    exempts the runtime's stub (minijail, zygote's app filter), and their
+    traps delivered to the guest;
+  - `tests/m2b.sh`: 32 checks (stack, fd listing, guest seccomp filter,
+    hwservicemanager + lshal);
+  - the test app and kit report whether the phone runs 32-bit programs
+    (`tests/mos32.c`, `lib/ABI/libmos32.so`).
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
-  on #1): M1, M2a and M2b phase 1.
+  on #1): M1, M2a and M2b (phases 1 and 2).
 - **CI** (`.github/workflows/ci.yml`, was probe.yml): NDK builds; M0 + M1 +
   M2 + M2b on x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and
   the Android 12 emulator (from `adb shell` and from the test app);
   artifacts `probe-android-arm64`, `multios-kit-android-arm64` (Termux kit:
-  M1 + M2 + M2b), `multios-app-android-arm64` (the test app, "MultiOS
-  tests", M1 + M2 + M2b).
+  32-bit check, M1 + M2 + M2b), `multios-app-android-arm64` (the test app,
+  "MultiOS tests": 32-bit check, M1 + M2 + M2b).
 
 ## Decisions already made (see DESIGN.md for rationale)
 - Interception: patched guest bionic (fast path) + seccomp RET_TRAP backstop. No
@@ -119,13 +138,13 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M2b phase 2: logd (serve `/proc/kmsg` from `.mos/kmsg`, translate
-   `SCM_CREDENTIALS`, `logcat`); vold or a vold stand-in plus `vdc` (init
-   waits on `vdc checkpoint markBootAttempt`); pid 1 for init (a guest pid
-   view; `/proc/1` is the host's now) and `/proc/<pid>/status` ids. Then on
-   to `zygote`. Gaps list: `docs/M2b.md`.
-2. Before M3: binder scatter-gather objects (`BINDER_TYPE_PTR`, `FDA`) for
-   HIDL HALs.
+1. M3 graphics: SurfaceFlinger with a GPU (gralloc, hwcomposer, EGL for the
+   VM in place of the emulator's goldfish ones; gfxstream per DESIGN.md),
+   so `DisplayManagerService` gets its display and the boot goes on.
+2. pid 1 for init and a VM view of cgroup files: init stops and restarts
+   services by killing their cgroup, which doesn't exist in the VM, so
+   `onrestart restart zygote` leaves zygote "stopping". Gaps list:
+   `docs/M2b.md`.
 The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
 milestone's test script from inside an app; add new ones to its asset list.
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home

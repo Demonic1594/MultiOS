@@ -25,7 +25,7 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 
-#define STACK_SIZE (8UL << 20)
+#define STACK_SIZE RT_STACK_SIZE
 
 // ---- host auxv ----------------------------------------------------------------
 struct auxv_pair { unsigned long type, val; };
@@ -231,6 +231,10 @@ out:
 // ---- initial stack ----------------------------------------------------------
 // Layout, high to low: strings and AT_RANDOM bytes; then (16-byte aligned)
 // argc, argv[], NULL, envp[], NULL, auxv pairs, AT_NULL.
+// The guest's initial stack pointer (where argc is), as the kernel's
+// mm->start_stack: what the guest reads as startstack in /proc/self/stat.
+unsigned long rt_stack_start;
+
 RT_NOSSP void *rt_build_stack(const struct rt_image *exe, const struct rt_image *interp,
                               char *const argv[], char *const envp[], const char *execfn,
                               char *err, size_t cap) {
@@ -307,5 +311,6 @@ RT_NOSSP void *rt_build_stack(const struct rt_image *exe, const struct rt_image 
   *w++ = 0;
   rt_memcpy(w, aux, (size_t)n * sizeof *aux);
 #undef PUT_STR
+  rt_stack_start = (unsigned long)sp;
   return sp;
 }

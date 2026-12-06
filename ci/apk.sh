@@ -2,7 +2,8 @@
 # Build the test app (build/multios-test-ARCH.apk) without Gradle: aapt2 link
 # (manifest + assets), javac, d8, zip in classes.dex and the native lib,
 # zipalign, apksigner. Inputs: build/mos-run-android-ARCH,
-# build/mos-bindertest-android-ARCH and build/guest-ARCH.tar.gz (ci/build.sh,
+# build/mos-bindertest-android-ARCH, build/mos32-android-{arm,x86} and
+# build/guest-ARCH.tar.gz (ci/build.sh,
 # ci/guest.sh), tests/m1.sh, tests/m2.sh, tests/m2b.sh, app/.
 #
 #   ci/apk.sh arm64|x86_64
@@ -16,8 +17,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=${1:?usage: ci/apk.sh arm64|x86_64}
 case $arch in
-  arm64) abi=arm64-v8a ;;
-  x86_64) abi=x86_64 ;;
+  arm64) abi=arm64-v8a arch32=arm ;;
+  x86_64) abi=x86_64 arch32=x86 ;;
   *) echo "unknown arch $arch" >&2; exit 2 ;;
 esac
 
@@ -49,6 +50,9 @@ cp "build/guest-$arch.tar.gz" "$out/assets/guest.tar.gz"
 cp tests/m1.sh tests/m2.sh tests/m2b.sh "$out/assets/"
 cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
+# The 32-bit check, among the 64-bit ABI's libraries: Android unpacks it into
+# the native library dir, where an app may run it (it checks no ELF class).
+cp "build/mos32-android-$arch32" "$out/lib/$abi/libmos32.so"
 
 # CI checkouts are shallow, so prefer the run number there.
 version_code=${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
@@ -61,7 +65,7 @@ javac -nowarn --release 11 -cp "$JAR" -d "$out/classes" $(find app/src -name '*.
 "$BT/d8" --release --min-api $MIN_SDK --lib "$JAR" --output "$out/dex" \
   $(find "$out/classes" -name '*.class')
 (cd "$out/dex" && zip -q ../unsigned.apk classes.dex)
-(cd "$out" && zip -q unsigned.apk "lib/$abi/libmosrun.so")
+(cd "$out" && zip -q unsigned.apk "lib/$abi/libmosrun.so" "lib/$abi/libmos32.so")
 "$BT/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"
 
 ks=build/m1-test.keystore

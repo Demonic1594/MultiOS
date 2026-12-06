@@ -399,12 +399,22 @@ RT_NOSSP static long simple(struct conn *c, uint32_t op, uint64_t a, uint64_t b,
 }
 
 // ---- BINDER_WRITE_READ -----------------------------------------------------------------
+// One fd the guest sends: checked, then passed along (SCM_RIGHTS) in object order.
+RT_NOSSP static int take_fd(uint32_t fd, int *fds, int *nfds) {
+  if (*nfds >= MB_MAX_FDS || SYS(__NR_fcntl, fd, F_GETFD, 0, 0, 0, 0) < 0) return 0;
+  fds[(*nfds)++] = (int)fd;
+  return 1;
+}
+
 // Copy one transaction's data and offsets into the staging area after *top
-// and point it there (offsets into the stage); collect its fds.
+// and point it there (offsets into the stage); likewise the buffers its
+// buffer objects point to (scatter-gather, BINDER_TYPE_PTR). Collect its fds:
+// fd objects', and those in fd arrays (BINDER_TYPE_FDA), which live in a
+// parent buffer already staged. The broker checks the rest, as the driver.
 RT_NOSSP static void stage_txn(struct binder_transaction_data *tr, char *s, size_t *top, int *fds, int *nfds) {
   size_t ds = tr->data_size, os = tr->offsets_size;
   if (ds > MB_STAGE_SIZE || os > MB_STAGE_SIZE || *top + ALIGN8(ds) + ALIGN8(os) > MB_STAGE_SIZE) {
-    // Too big: the broker refuses it (BR_FAILED_REPLY), as the driver would.
+  too_big:  // the broker refuses it (BR_FAILED_REPLY), as the driver would
     tr->data.ptr.buffer = tr->data.ptr.offsets = MB_STAGE_SIZE;
     return;
   }
@@ -414,16 +424,44 @@ RT_NOSSP static void stage_txn(struct binder_transaction_data *tr, char *s, size
   size_t ooff = *top;
   rt_memcpy(s + ooff, (const void *)(uintptr_t)tr->data.ptr.offsets, os);
   *top += ALIGN8(os);
-  for (size_t i = 0; i + sizeof(uint64_t) <= os; i += sizeof(uint64_t)) {
+  size_t n = os / sizeof(uint64_t);
+  for (size_t i = 0; i < n; i++) {
     uint64_t off;
-    rt_memcpy(&off, s + ooff + i, sizeof off);
-    if (off > ds || ds - off < sizeof(struct binder_fd_object)) continue;
-    struct binder_fd_object *fo = (struct binder_fd_object *)(s + doff + off);
-    if (fo->hdr.type != BINDER_TYPE_FD) continue;
-    if (*nfds < MB_MAX_FDS && SYS(__NR_fcntl, fo->fd, F_GETFD, 0, 0, 0, 0) >= 0)
-      fds[(*nfds)++] = (int)fo->fd;
-    else
-      fo->hdr.type = 0;  // the broker fails the transaction
+    rt_memcpy(&off, s + ooff + i * sizeof off, sizeof off);
+    if (off > ds || ds - off < sizeof(struct binder_object_header)) continue;
+    struct binder_object_header *h = (struct binder_object_header *)(s + doff + off);
+    if (h->type == BINDER_TYPE_FD && ds - off >= sizeof(struct binder_fd_object)) {
+      struct binder_fd_object *fo = (struct binder_fd_object *)h;
+      if (!take_fd(fo->fd, fds, nfds)) fo->hdr.type = 0;  // the broker fails the transaction
+    } else if (h->type == BINDER_TYPE_PTR && ds - off >= sizeof(struct binder_buffer_object)) {
+      struct binder_buffer_object *bp = (struct binder_buffer_object *)h;
+      if (bp->length > MB_STAGE_SIZE || *top + ALIGN8(bp->length) > MB_STAGE_SIZE) goto too_big;
+      rt_memcpy(s + *top, (const void *)(uintptr_t)bp->buffer, bp->length);
+      bp->buffer = *top;
+      *top += ALIGN8(bp->length);
+    } else if (h->type == BINDER_TYPE_FDA && ds - off >= sizeof(struct binder_fd_array_object)) {
+      struct binder_fd_array_object *fda = (struct binder_fd_array_object *)h;
+      uint64_t poff;  // the parent, a buffer object earlier in the list, staged above
+      struct binder_buffer_object *parent = NULL;
+      if (fda->parent < i) {
+        rt_memcpy(&poff, s + ooff + fda->parent * sizeof poff, sizeof poff);
+        if (poff <= ds && ds - poff >= sizeof *parent) parent = (struct binder_buffer_object *)(s + doff + poff);
+      }
+      if (!parent || parent->hdr.type != BINDER_TYPE_PTR || fda->num_fds > MB_MAX_FDS ||
+          fda->parent_offset > parent->length ||
+          fda->num_fds * sizeof(uint32_t) > parent->length - fda->parent_offset) {
+        fda->hdr.type = 0;
+        continue;
+      }
+      for (uint64_t k = 0; k < fda->num_fds; k++) {
+        uint32_t fd;
+        rt_memcpy(&fd, s + parent->buffer + fda->parent_offset + k * sizeof fd, sizeof fd);
+        if (!take_fd(fd, fds, nfds)) {
+          fda->hdr.type = 0;
+          break;
+        }
+      }
+    }
   }
   tr->data.ptr.buffer = doff;
   tr->data.ptr.offsets = ooff;
