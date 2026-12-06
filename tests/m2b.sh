@@ -49,6 +49,15 @@ fail() {
 }
 guest() { "$RUN" -r "$G" "$@" 2>&1; }  # a VM of its own
 vm() { "$RUN" -a -r "$G" "$@" 2>&1; }  # a process in the booted VM
+# ...in the background, its output in a file; $! is then mos-run's own pid,
+# so killing it stops the guest process (mos-run kills its children). Not
+# "vm ... &": that backgrounds a subshell, and Android's mksh puts off a
+# SIGTERM to a subshell until its child exits, so kill and wait would hang.
+vm_bg() {
+  vm_out=$1
+  shift
+  "$RUN" -a -r "$G" "$@" >"$vm_out" 2>&1 &
+}
 check() {  # (not "out": that is mos-run's output file, named at the end)
   name=$1 got=$2
   shift 2
@@ -206,7 +215,7 @@ check "...a multi-touch screen over the display (720x1280, INPUT_PROP_DIRECT)" \
   -E '0035 : value 0, min 0, max 719,.*0036 : value 0, min 0, max 1279,.*INPUT_PROP_DIRECT'
 ge="$G/data/local/tmp/m2b-getevent.out"
 opened=$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)
-vm /system/bin/getevent -l -c 12 >"$ge" &
+vm_bg "$ge" /system/bin/getevent -l -c 12
 gp=$!
 i=0
 while [ $i -lt 40 ] && [ "$(grep -c "a guest opened" "$G/.mos/input.log" 2>/dev/null)" -le "$opened" ]; do
@@ -251,7 +260,7 @@ if [ -n "${MOS_RENDER:-}" ]; then
       "$(grep 'mos-render: display' "$G/.mos/render.log" 2>&1)" -F "display: the app took frame 1 "
     echo "  [INFO] showing the boot animation for ${MOS_DISPLAY_HOLD} s (touches on it reach the guest)"
     touches="$G/data/local/tmp/m2b-touches.out"
-    vm /system/bin/getevent -l >"$touches" &
+    vm_bg "$touches" /system/bin/getevent -l
     tp=$!
     sleep "$MOS_DISPLAY_HOLD"
     kill $tp 2>/dev/null
