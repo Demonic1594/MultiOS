@@ -138,7 +138,9 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
-- **M3 step 4 (the app window): BUILT, passes in CI (the emulator, run 47662259274), the phone to confirm**
+- **M3 step 4 (the app window): DONE, and with it M3** (CI's emulator, run
+  47662259274, and the phone: the boot animation in the app's window, first
+  frame 2.6 to 2.9 s after boot; `docs/results/m3-app-window-phone.jpg`)
   (`docs/M3.md`, "Step 4"): the minimal tree (`ci/guest.sh`) now boots to
   SurfaceFlinger and the boot animation (the graphics programs and the HAL
   libraries they `dlopen`; mkguest: a closure that follows the linker's
@@ -195,10 +197,12 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 step 4 (`docs/M3.md`): confirm the boot animation in the app window
-   on the phone; then `/dev/input` for system_server (touch), and a
-   zero-copy display path (B or C in "Step 4: Choices") when frames cost
-   matters.
+1. M4 (`docs/DESIGN.md`): system_server and the launcher, to a home
+   screen in the app's window. First `/dev/input` for system_server
+   (EventHub; touch from the app), then the boot past it; the test app
+   needs the full image's framework, not the minimal tree. A zero-copy
+   display path (B or C in `docs/M3.md`, "Step 4: Choices") when frame
+   cost matters.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:
