@@ -36,8 +36,9 @@ Host app (Kotlin): VM list, per-VM settings, floating window, miniball
 | Syscall interception | Patched guest bionic (fast path) + seccomp `RET_TRAP` backstop keyed on instruction pointer. No ptrace | Measured ~0.75–1 µs vs ~27 µs per intercepted call for ptrace (x86 test machine); catches raw `svc` calls; `Seccomp: 2` is normal for every Android app; no `TracerPid` |
 | Running guest executables | Userland ELF loader (no `execve`); fallback: ship executables as `lib*.so` in the APK | Android 10+ blocks `execve` from app-writable storage for targetSdk ≥ 29 |
 | Binder | Emulate binder, hwbinder, vndbinder: a broker process per VM (`mos-binderd`, the kernel driver's rules) + the runtime's handler, over sockets and shared memory ([M2](M2.md)) | Apps can't run a second service manager on the phone's binder |
+| Init | The guest's own Android init, unmodified; the runtime emulates what it asks of the kernel (capabilities, owners, socket names and peer credentials, mounts, tunables); stand-ins for ueventd and apexd ([M2b](M2b.md)) | Services start as the guest image's rc files define them; a replacement init would have to track Android's |
 | Graphics | gfxstream (guest encoder in ROM, host decoder in `:vm`) | Independent of the phone's GPU driver version; Google already runs this path on phones (Linux Terminal) |
-| Filesystem | One read-only shared system tree + one data dir per VM, paths redirected; uids/modes kept in a metadata table | No `mount` without root; all files really belong to the host app's uid |
+| Filesystem | One read-only shared system tree + one data dir per VM, paths redirected; owners kept in a table shared by the VM's processes, root by default ([M2b](M2b.md)); modes are the real ones | No `mount` without root; all files really belong to the host app's uid |
 | Hardware | Thin guest HAL stubs talking to the host over one shared-memory channel | One mechanism for GPS, sensors, battery, audio, RIL, Wi-Fi, camera |
 | Process killer | First-run setup: Android 14+ "Disable child process restrictions"; 12L/13 self-ADB via Wireless debugging; re-checked on every VM boot | A booted guest exceeds the 32 phantom-process limit |
 
@@ -71,7 +72,7 @@ it won't run.
 |---|---|---|
 | M0 | Interception works on the target phone | Done: PASS on SCG32, Android SDK 37 ([results](results/M0.md)) |
 | M1 | Userland loader | Done: guest programs, fork and in-process `execve`, in CI and on SCG32 inside an app targeting SDK 37 (`untrusted_app`) ([notes](M1.md), [results](results/M1.md)) |
-| M2 | Binder emulation (+ init, guest property area) | M2a done: guest `servicemanager` + two processes exchange binder calls, fds, nested calls and death notifications, in CI and on SCG32 inside an app targeting SDK 37 ([notes](M2.md), [results](results/M2.md)). M2b next: guest init + property area |
+| M2 | Binder emulation (+ init, guest property area) | M2a done: guest `servicemanager` + two processes exchange binder calls, fds, nested calls and death notifications, in CI and on SCG32 inside an app targeting SDK 37 ([notes](M2.md), [results](results/M2.md)). M2b phase 1 done: the guest's own init boots, serves properties and starts `servicemanager`; processes join the running VM ([notes](M2b.md), [results](results/M2b.md)). Phase 2 next: logd, vold, pid 1 |
 | M3 | Graphics | guest `surfaceflinger` + gfxstream: boot animation visible in an app window (go/no-go) |
 | M4 | Boot | `system_server` + launcher: home screen |
 | M5 | P0 features | identity profiles, multiple VMs, reset-as-new-device |

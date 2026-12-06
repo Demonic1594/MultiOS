@@ -10,13 +10,17 @@ run from a guest tree through our own loader, in CI and on the phone, including
 inside an ordinary app targeting SDK 37. **M2a done** ([notes](docs/M2.md),
 [results](docs/results/M2.md)): binder between guest processes, through an
 emulated `/dev/binder` with the guest's own `servicemanager`, in CI and on the
-phone inside an ordinary app targeting SDK 37. Next: M2b (guest init and the
-property area).
+phone inside an ordinary app targeting SDK 37. **M2b phase 1 done**
+([notes](docs/M2b.md), [results](docs/results/M2b.md)): Android 12's own
+`init` boots as the VM's first process, serves properties and starts
+`servicemanager`; other processes join the running VM like `adb shell`.
+Next: M2b phase 2 (logd, vold, pid 1, on towards `zygote`).
 
 ## Run the tests on your phone (no PC needed)
 
-The kit runs the M1 test (real Android 12 programs from a guest tree) and the
-M2 test (binder calls between guest processes) from Termux.
+The kit runs the M1 test (real Android 12 programs from a guest tree), the
+M2 test (binder calls between guest processes) and the M2b test (the guest's
+own init boots) from Termux.
 
 1. In Termux (F-Droid/GitHub build): `termux-setup-storage`.
 2. On GitHub, open **Actions → ci → latest run on the `ccr-b1985c4b-nhun1l` branch → Artifacts** and
@@ -29,7 +33,7 @@ sh mos/run.sh
 ```
 
 Every check should say `PASS`, and the last line should read
-`M1 exit status 0, M2 exit status 0`. The output is also saved to
+`M1 exit status 0, M2 exit status 0, M2b exit status 0`. The output is also saved to
 `Download/multios-out.txt`. Please share it.
 
 ### The same tests as an app
@@ -43,7 +47,7 @@ targeting a current SDK (Termux targets an old one).
    Play Protect may warn about an unknown app ("Install anyway"). Every CI
    build is signed with a new test key, so uninstall the previous one (also
    the older "MultiOS M1 test") before installing a newer one.
-3. Open **MultiOS tests**. It runs by itself (M1, then M2). Every check
+3. Open **MultiOS tests**. It runs by itself (M1, M2, then M2b). Every check
    should say `PASS`, and the SELinux context near the top should be
    `u:r:untrusted_app:...`. Use **Share**, or send `Download/multios-app-out.txt`.
 
@@ -82,9 +86,9 @@ Every line under "Redirection" should say `PASS`. Please share the full output.
 
 | Job | What it proves |
 |---|---|
-| `linux-x86_64` | Builds all targets with the Android NDK; M0 probe, M1 loader test (Android 12 x86_64 guest) and M2 binder test on x86_64 Linux |
-| `linux-arm64` | M0 probe, M1 loader test and M2 binder test on a real ARM64 CPU, running real arm64 Android 12 binaries (GitHub's arm64 runner, Linux) |
-| `android-emulator` | M0 probe, M1 loader test and M2 binder test inside a real Android 12 (API 31, x86_64) emulator, from `adb shell` and then from inside the test app (SELinux `untrusted_app`) |
+| `linux-x86_64` | Builds all targets with the Android NDK; M0 probe, M1 loader test (Android 12 x86_64 guest), M2 binder test and M2b init test on x86_64 Linux |
+| `linux-arm64` | M0 probe and the M1, M2 and M2b tests on a real ARM64 CPU, running real arm64 Android 12 binaries (GitHub's arm64 runner, Linux) |
+| `android-emulator` | M0 probe and the M1, M2 and M2b tests inside a real Android 12 (API 31, x86_64) emulator, from `adb shell` and then from inside the test app (SELinux `untrusted_app`) |
 | `phone-kit` | Packs `multios-kit-android-arm64` (`mos-run`, an arm64 guest tree and the tests, for Termux) and builds `multios-app-android-arm64` (the test app) |
 
 Guest trees come from Google's Android 12 emulator system images, built by

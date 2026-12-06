@@ -56,17 +56,48 @@ Full design: `docs/DESIGN.md`.
     app run needed this: with the app's real uid, servicemanager refused to
     register itself.
   - Gaps that matter next: no `BINDER_TYPE_PTR`/`FDA` (HIDL, needed for
-    HALs in M3), no `BR_TRANSACTION_SEC_CTX`; no capabilities,
-    `/proc/<pid>/status` ids or `SO_PEERCRED` in the credential view yet.
+    HALs in M3), no `BR_TRANSACTION_SEC_CTX`.
+- **M2b phase 1 (the guest's own init): DONE locally, CI pending.**
+  Android 12's real init (`second_stage`) boots as the VM's first process,
+  builds the property area, serves properties and starts its core services,
+  `servicemanager` among them; processes that join the VM see its
+  properties and its servicemanager (`tests/m2b.sh`, 27 checks, incl. 11
+  kernel checks from `mos-bindertest kernel`). Design, prior art and gaps:
+  `docs/M2b.md`; results `docs/results/M2b.md`.
+  - `mos-run -b -r ROOT /system/bin/init second_stage` boots a VM (resets
+    its `/dev`, kernel log, tunables, credential table; the broker listens
+    on `ROOT/.mos/binder`); `mos-run -a -r ROOT CMD` joins it (like
+    `adb shell`, as root). mos-run stays as a keeper (subreaper) and stops
+    every VM process when the first one exits or it gets SIGTERM.
+  - The VM's state is in `ROOT/.mos/`: `kmsg` (the guest's `/dev/kmsg`),
+    `proc/cmdline` (written by mkguest), `sysctl/` (per-VM copies of
+    tunables init writes), `vmstate` (owner table + credential table,
+    shared memory), `binder`.
+  - `/dev` is the guest's own (tree's `dev/`), with null, zero, urandom,
+    tty, ptmx, pts, ashmem and similar passed through.
+  - New in the runtime: file owners (`runtime/owner.c`, root by default),
+    capabilities and securebits (`runtime/cred.c`), unix socket names
+    through an O_PATH root fd at a fixed private fd number, `SO_PEERCRED`
+    with guest ids, `SO_PEERSEC`, mounts/namespaces/limits answered as
+    success, `security.selinux` xattrs.
+  - Bug fixed that dated from M1: `sigprocmask` from inside the SIGSYS
+    handler was undone at sigreturn (the kernel restores `uc_sigmask`), so
+    the guest could never block signals. The handler now edits
+    `uc_sigmask`. Init hung on SIGCHLD without it.
+  - mkguest replaces ueventd and apexd with shell stand-ins (no uevents,
+    APEXes already flattened).
+  - On a full tree, init gets past servicemanager to logd, lmkd,
+    hwservicemanager; vold aborts and init waits for `vdc`.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
-  on #1): M1 and M2a.
+  on #1): M1, M2a and M2b phase 1.
 - **CI** (`.github/workflows/ci.yml`, was probe.yml): NDK builds; M0 + M1 +
-  M2 on x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and the
-  Android 12 emulator (from `adb shell` and from the test app); artifacts
-  `probe-android-arm64`, `multios-kit-android-arm64` (Termux kit: M1 + M2),
-  `multios-app-android-arm64` (the test app, "MultiOS tests", M1 + M2).
+  M2 + M2b on x86_64 Linux, ARM64 Linux (real arm64 Android binaries) and
+  the Android 12 emulator (from `adb shell` and from the test app);
+  artifacts `probe-android-arm64`, `multios-kit-android-arm64` (Termux kit:
+  M1 + M2 + M2b), `multios-app-android-arm64` (the test app, "MultiOS
+  tests", M1 + M2 + M2b).
 
 ## Decisions already made (see DESIGN.md for rationale)
 - Interception: patched guest bionic (fast path) + seccomp RET_TRAP backstop. No
@@ -85,11 +116,11 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M2b: guest init (second stage) + the property area. bionic wants
-   root-owned property files, so this needs the ownership view (the
-   metadata table in DESIGN) next to the credentials M2a added, plus
-   capabilities and `SO_PEERCRED`. Then logd (`/dev/socket/logdw`). Guest fork and in-process exec
-   (runtime/exec.c) and binder (M2a) are what init needs from below.
+1. M2b phase 2: logd (serve `/proc/kmsg` from `.mos/kmsg`, translate
+   `SCM_CREDENTIALS`, `logcat`); vold or a vold stand-in plus `vdc` (init
+   waits on `vdc checkpoint markBootAttempt`); pid 1 for init (a guest pid
+   view; `/proc/1` is the host's now) and `/proc/<pid>/status` ids. Then on
+   to `zygote`. Gaps list: `docs/M2b.md`.
 2. Before M3: binder scatter-gather objects (`BINDER_TYPE_PTR`, `FDA`) for
    HIDL HALs.
 The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
@@ -100,8 +131,13 @@ screen; M5 the P0 identity features.
 ## Local development
 - NDK r27c: `ANDROID_NDK_HOME=... ci/build.sh`.
 - Guest tree: `ci/guest.sh x86_64 WORKDIR` (downloads ~630 MB, checks SHA-1),
-  then `sh tests/m1.sh build/mos-run-host GUEST_DIR` and
-  `sh tests/m2.sh build/mos-run-host GUEST_DIR build/mos-bindertest-android-x86_64`.
+  then `sh tests/m1.sh build/mos-run-host GUEST_DIR`,
+  `sh tests/m2.sh build/mos-run-host GUEST_DIR build/mos-bindertest-android-x86_64`
+  and `sh tests/m2b.sh` with the same arguments. To test as an app would
+  run (every file owned by one non-root uid), copy the tree somewhere a
+  uid like 10105 can reach, `chown -R` it, and run the tests under
+  `setpriv --reuid=10105 --regid=10105 --clear-groups`. Init's log is
+  `GUEST_DIR/.mos/kmsg`.
   `MOS_BINDER_LOG=FILE` makes the broker log there.
 - Test app: `ci/apk.sh x86_64|arm64` after the above (needs a JDK; downloads
   pinned SDK build-tools and platform 37, ~130 MB, into build/android-sdk).
@@ -126,7 +162,7 @@ chmod +x <binary> && ./<binary> 2>&1 | tee /storage/emulated/0/Download/out.txt
 
 ## Repo / session notes
 - Repo: Demonic1594/MultiOS (public). Branches: claude/probe-and-ci (M0, PR #1),
-  ccr-b1985c4b-nhun1l (M1 and M2, PR #2).
+  ccr-b1985c4b-nhun1l (M1, M2a, M2b; PR #2).
 - Owner preference: NO Claude attribution lines in commits or PRs.
 - PRs: GraphQL is blocked; create via `gh api repos/{o}/{r}/pulls ... -F draft=true`.
 - Commits use the owner's noreply identity (Demonic1594).
