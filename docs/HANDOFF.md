@@ -89,8 +89,9 @@ Full design: `docs/DESIGN.md`.
     `uc_sigmask`. Init hung on SIGCHLD without it.
   - mkguest replaces ueventd and apexd with shell stand-ins (no uevents,
     APEXes already flattened).
-- **M2b phase 2 (on to system_server): DONE on the development machine;
-  CI and phone pending.** On the full Android 12 image (uid 10105), the
+- **M2b phase 2 (on to system_server): DONE.** The 32 checks pass on the
+  phone (SCG32, inside the test app, commit 8b4b725) and in CI. The SCG32
+  runs no 32-bit programs (its kernel refuses them): the guest stays 64-bit. On the full Android 12 image (uid 10105), the
   boot reaches `system_server` in 1.75 s; it runs its bootstrap services up
   to `DisplayManagerService`, which waits for SurfaceFlinger (no GPU: M3).
   64 services run, logd, vold, lmkd, keystore2, netd, the HIDL HALs and

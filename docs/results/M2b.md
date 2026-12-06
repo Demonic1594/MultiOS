@@ -56,7 +56,37 @@ The new checks:
   [PASS] HIDL calls through hwservicemanager (lshal; scatter-gather buffers)
 ```
 
-CI and the phone: pending (the next app build).
+### On the phone (SCG32, Android SDK 37, arm64): all 32 checks PASS
+
+The test app from CI (commit 8b4b725, `multios-app-android-arm64`),
+targetSdk 37, in `untrusted_app`. Boot to servicemanager: 329 ms. M1 (23)
+and M2 (26, ping round trip 94.3 µs) pass in the same run. The new checks:
+
+```
+  [PASS] the main thread's stack, as ART finds and guards it: pthread_getattr_np 0: 0x7579fc4000 + 8192 KiB, here 0x757a7c37ef; protect the lowest page 0/ok
+  [PASS] /proc/self/fd lists the guest's fds only: 6 fds listed
+  [PASS] a seccomp filter of the guest's own: it decides for the guest, not for the runtime: install 0/0; getppid trapped 1 (nr 173, data 0) -> 2; memfd_create -1/Permission denied; /proc/self/stat (the runtime's memfd) read
+  [PASS] init started hwservicemanager (init.svc.hwservicemanager)
+  [PASS] HIDL calls through hwservicemanager (lshal; scatter-gather buffers)
+```
+
+**32-bit: the phone runs no 32-bit programs.** Android lists no 32-bit
+ABIs, and the kernel refused the static armv7 program (`libmos32.so`):
+exec failed, and the exec fallback then ran the file as a shell script
+("syntax error: unexpected '84'"). The guest stays 64-bit only; 32-bit apps
+would need a translator. (The app now says so plainly instead of showing
+the shell's error.)
+
+```
+== 32-bit ==
+  Android's 32-bit ABIs: none
+  .../lib/arm64/libmos32.so[1]: syntax error: unexpected '84' (exit status 1)
+```
+
+### CI (commit 8b4b725): all PASS
+
+All jobs pass: x86_64 and ARM64 Linux, the Android 12 emulator from
+`adb shell` and inside the test app (32 checks each).
 
 ## Phase 1
 

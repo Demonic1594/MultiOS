@@ -16,7 +16,11 @@ rm -rf guest && mkdir guest && tar -xzf guest-arm64.tar.gz -C guest || exit 1
 tests() {
   echo "== 32-bit =="
   echo "  ABIs: $(getprop ro.product.cpu.abilist)"
-  echo "  $(./mos32 2>&1 || echo "32-bit programs do not run (exit status $?)")"
+  out32=$(./mos32 2>&1)
+  case $out32 in
+    "32-bit programs run"*) echo "  $out32" ;;
+    *) echo "  32-bit programs do not run: the kernel refused a 32-bit program ($out32)" ;;
+  esac
   echo
   sh m1.sh ./mos-run ./guest
   m1=$?

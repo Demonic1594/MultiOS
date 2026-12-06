@@ -194,7 +194,15 @@ public class Main extends Activity {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       copy(p.getInputStream(), out);
       int st = p.waitFor();
-      line("  " + out.toString("UTF-8").trim() + (st == 0 ? "" : " (exit status " + st + ")"));
+      String o = out.toString("UTF-8").trim();
+      if (st == 0 && o.startsWith("32-bit programs run")) {
+        line("  " + o);
+      } else {
+        // exec failed with ENOEXEC, and the exec fallback ran the file as a
+        // shell script ("syntax error"): the kernel has no 32-bit mode.
+        line("  32-bit programs do not run: the kernel refused a 32-bit program (exit status "
+            + st + ": " + o + ")");
+      }
     } catch (Exception e) {
       line("  32-bit programs do not run: " + e.getMessage());
     }
