@@ -53,6 +53,12 @@ long rt_unmap_path(char *s, long len);
 // Forget the guest's SIGSYS handler (exec resets handlers), keeping SIG_IGN.
 void rt_reset_guest_sigsys(void);
 
+// ---- credentials (cred.c) ---------------------------------------------------------
+// The guest's uids and gids: get*id, set*id, getgroups/setgroups (rt_cred_call
+// takes the call's number and arguments) and the euid binder reports.
+long rt_cred_call(long nr, const long a[6]);
+int rt_cred_euid(void);
+
 // ---- binder (binder.c: guest side; binderd.c: the broker) ---------------------
 // Runtime-private fds (binder connections, buffers, the control socket) live
 // in [rt_fd_base, rt_fd_base + RT_FD_SPAN), where the filter traps ioctl,
@@ -60,7 +66,6 @@ void rt_reset_guest_sigsys(void);
 #define RT_FD_SPAN 256
 extern int rt_fd_base;
 extern int rt_binder_ctl;   // control socket to the broker; -1: no binder
-extern int rt_binder_euid;  // the euid binder reports for us (the guest's view)
 
 // Start the broker (host code; before the guest starts). Returns the control
 // socket or -errno.

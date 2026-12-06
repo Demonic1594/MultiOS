@@ -254,7 +254,7 @@ RT_NOSSP void *rt_build_stack(const struct rt_image *exe, const struct rt_image 
     switch (host_auxv[i].type) {
       case AT_PHDR: case AT_PHENT: case AT_PHNUM: case AT_BASE: case AT_ENTRY:
       case AT_EXECFN: case AT_RANDOM: case AT_PLATFORM: case AT_SECURE: case AT_FLAGS:
-      case AT_EXECFD:
+      case AT_EXECFD: case AT_UID: case AT_EUID: case AT_GID: case AT_EGID:
         continue;  // replaced below
       default:
         aux[n++] = host_auxv[i];
@@ -286,6 +286,12 @@ RT_NOSSP void *rt_build_stack(const struct rt_image *exe, const struct rt_image 
   aux[n++] = (struct auxv_pair){AT_FLAGS, 0};
   aux[n++] = (struct auxv_pair){AT_ENTRY, exe->entry};
   aux[n++] = (struct auxv_pair){AT_SECURE, 0};
+  // The guest's credentials (cred.c), not the host app's.
+  static const long no_args[6];
+  aux[n++] = (struct auxv_pair){AT_UID, (unsigned long)rt_cred_call(__NR_getuid, no_args)};
+  aux[n++] = (struct auxv_pair){AT_EUID, (unsigned long)rt_cred_call(__NR_geteuid, no_args)};
+  aux[n++] = (struct auxv_pair){AT_GID, (unsigned long)rt_cred_call(__NR_getgid, no_args)};
+  aux[n++] = (struct auxv_pair){AT_EGID, (unsigned long)rt_cred_call(__NR_getegid, no_args)};
   aux[n++] = (struct auxv_pair){AT_RANDOM, (uintptr_t)s_random};
   aux[n++] = (struct auxv_pair){AT_EXECFN, (uintptr_t)s_execfn};
   if (s_platform) aux[n++] = (struct auxv_pair){AT_PLATFORM, (uintptr_t)s_platform};

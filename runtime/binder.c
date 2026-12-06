@@ -30,7 +30,6 @@
 
 int rt_fd_base = 1536;
 int rt_binder_ctl = -1;
-int rt_binder_euid;
 
 #define ALIGN8(x) (((x) + 7) & ~(size_t)7)
 #define MAX_PROC 16
@@ -215,7 +214,7 @@ RT_NOSSP static void fill_req(struct mb_req *q, uint32_t op, uint32_t seq, int c
   q->seq = seq;
   q->pid = (int32_t)getpid_();
   q->tid = (int32_t)gettid_();
-  q->euid = rt_binder_euid;
+  q->euid = rt_cred_euid();
   q->ctx = (uint32_t)ctx;
   q->token = token;
 }

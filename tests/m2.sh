@@ -1,5 +1,6 @@
 #!/bin/sh
-# MultiOS milestone 2a check: binder between guest processes. The guest's own
+# MultiOS milestone 2a check: binder between guest processes, and the guest's
+# credentials binder reports (a guest starts as root). The guest's own
 # servicemanager runs as the context manager of the emulated /dev/binder, and
 # mos-bindertest (tests/bindertest.c) registers a service in one guest process
 # and calls it from another through the guest's libbinder.
@@ -60,6 +61,18 @@ same "SELinux present and permissive (toybox getenforce)" "$(guest /system/bin/g
 same "a process's context is the guest's, not the host's" \
   "$(guest /system/bin/toybox cat /proc/self/attr/current | tr -d '\0')" "u:r:kernel:s0"
 
+echo "== The guest's credentials =="
+# The guest's own uids and gids, whatever the host uid is (in the test app,
+# an app uid).
+same "toybox id: root, in the guest's context" "$(guest /system/bin/id)" \
+  "uid=0(root) gid=0(root) groups=0(root) context=u:r:kernel:s0"
+creds=$(guest /data/local/tmp/mos-bindertest creds; echo "== exit $?")
+printf '%s\n' "$creds" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$creds" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$creds" | grep -c '^  \[PASS\]')" -lt 6 ] || ! printf '%s\n' "$creds" | grep -qx '== exit 0'; then
+  fail "credential checks ran and exited 0" "$creds"
+fi
+
 echo "== Binder between guest processes =="
 # One guest shell, so all of it shares one VM (one broker).
 run=$(guest /system/bin/sh -c '
@@ -85,7 +98,7 @@ printf '%s\n' "$client" | grep -E '^  \[(PASS|FAIL|INFO)\]'
 nfail=$(printf '%s\n' "$client" | grep -c '^  \[FAIL\]')
 npass=$(printf '%s\n' "$client" | grep -c '^  \[PASS\]')
 fails=$((fails + nfail))
-if [ "$npass" -lt 12 ] || ! printf '%s\n' "$run" | grep -qx '== client exit 0'; then
+if [ "$npass" -lt 13 ] || ! printf '%s\n' "$run" | grep -qx '== client exit 0'; then
   fail "client ran all its checks and exited 0 ($npass passed)" "$run"
 fi
 check "the server exited when told to, with status 0" "$run" -x '== server exit 0'

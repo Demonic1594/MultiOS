@@ -4,9 +4,11 @@
 //
 //   mos-bindertest serve NAME    register service NAME and serve it
 //   mos-bindertest client NAME   call it; prints [PASS]/[FAIL] lines, exits 1 on failure
+//   mos-bindertest creds         the guest's credentials (get/set*id); same output
 //
 // The client checks: lookup through servicemanager, ping, a call with the
-// caller's pid/uid as the driver reports them, a file descriptor passed in a
+// caller's pid/uid as the driver reports them (also after the caller changes
+// its euid), a file descriptor passed in a
 // transaction, a call back into the client from inside the server's handler
 // (nested transaction), a one-way call, a death notification when the server
 // exits, and servicemanager forgetting the dead service.
@@ -18,10 +20,12 @@
 #include <android/binder_status.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <grp.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -172,6 +176,21 @@ static double now(void) {
   return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
+// ECHO "hello": the reply string, and the caller's pid and uid as the server saw them.
+static binder_status_t echo(AIBinder *srv, char **s, int32_t *pid, int32_t *uid) {
+  AParcel *in = NULL, *out = NULL;
+  *s = NULL;
+  *pid = *uid = -1;
+  binder_status_t st = AIBinder_prepareTransaction(srv, &in);
+  if (st == STATUS_OK) st = AParcel_writeString(in, "hello", 5);
+  if (st == STATUS_OK) st = AIBinder_transact(srv, ECHO, &in, &out, 0);
+  if (st == STATUS_OK) st = AParcel_readString(out, s, str_alloc);
+  if (st == STATUS_OK) st = AParcel_readInt32(out, pid);
+  if (st == STATUS_OK) st = AParcel_readInt32(out, uid);
+  if (out) AParcel_delete(out);
+  return st;
+}
+
 static int client(const char *name) {
   char d[512];
   startThreadPool();  // death notifications arrive on a binder thread
@@ -194,19 +213,21 @@ static int client(const char *name) {
   // a call, and who the server thinks called
   AParcel *in = NULL, *out = NULL;
   char *s = NULL;
-  int32_t pid = -1, uid = -1;
-  st = AIBinder_prepareTransaction(srv, &in);
-  if (st == STATUS_OK) st = AParcel_writeString(in, "hello", 5);
-  if (st == STATUS_OK) st = AIBinder_transact(srv, ECHO, &in, &out, 0);
-  if (st == STATUS_OK) st = AParcel_readString(out, &s, str_alloc);
-  if (st == STATUS_OK) st = AParcel_readInt32(out, &pid);
-  if (st == STATUS_OK) st = AParcel_readInt32(out, &uid);
-  if (out) AParcel_delete(out);
+  int32_t pid, uid;
+  st = echo(srv, &s, &pid, &uid);
   snprintf(d, sizeof d, "status %d, reply \"%s\"", st, s ? s : "");
   result(st == STATUS_OK && s && !strcmp(s, "echo:hello"), "call with a string, reply", d);
   free(s);
   snprintf(d, sizeof d, "pid %d (ours %d), uid %d", pid, getpid(), uid);
   result(pid == getpid() && uid == 0, "caller's pid and uid as the server sees them", d);
+  // ...as our guest euid, which we may change: the server sees the new one
+  int rc = setresuid(-1, 1000, -1);
+  st = echo(srv, &s, &pid, &uid);
+  free(s);
+  int back = setresuid(-1, 0, -1);  // our saved uid is still 0
+  snprintf(d, sizeof d, "setresuid %d, status %d, uid %d, back to euid %d: %d", rc, st, uid, geteuid(), back);
+  result(rc == 0 && st == STATUS_OK && uid == 1000 && back == 0 && geteuid() == 0,
+         "after the caller sets its euid to 1000, the server sees uid 1000", d);
 
   // a file descriptor in a transaction
   int p[2];
@@ -273,9 +294,65 @@ static int client(const char *name) {
   return fails ? 1 : 0;
 }
 
+// ---- the guest's credentials ------------------------------------------------------
+// The guest starts as root whatever the host uid is, and set*id follow the
+// kernel's rules on the guest's ids. Ends unprivileged: run it last.
+static int creds(void) {
+  char d[256];
+  uid_t r = 9, e = 9, sv = 9;
+  getresuid(&r, &e, &sv);
+  snprintf(d, sizeof d, "uid %d euid %d gid %d egid %d, resuid %d %d %d", getuid(), geteuid(), getgid(), getegid(), r, e, sv);
+  result(getuid() == 0 && geteuid() == 0 && getgid() == 0 && getegid() == 0 && r == 0 && e == 0 && sv == 0,
+         "a guest process starts as root", d);
+  snprintf(d, sizeof d, "AT_UID %lu AT_EUID %lu AT_GID %lu AT_EGID %lu", getauxval(AT_UID), getauxval(AT_EUID),
+           getauxval(AT_GID), getauxval(AT_EGID));
+  result(!getauxval(AT_UID) && !getauxval(AT_EUID) && !getauxval(AT_GID) && !getauxval(AT_EGID),
+         "the aux vector agrees", d);
+
+  gid_t set[2] = {1004, 1007}, got[4] = {0};
+  int rc = setgroups(2, set);
+  int n = getgroups(4, got), n0 = getgroups(0, NULL);
+  errno = 0;
+  int small = getgroups(1, got);
+  int small_err = errno;
+  snprintf(d, sizeof d, "setgroups %d, getgroups %d [%d %d], count %d, too small %d/%s", rc, n, got[0], got[1], n0,
+           small, strerror(small_err));
+  result(rc == 0 && n == 2 && got[0] == 1004 && got[1] == 1007 && n0 == 2 && small == -1 && small_err == EINVAL,
+         "setgroups and getgroups", d);
+
+  int g = setresgid(1000, 1000, 1000);
+  int u = setresuid(1000, 1000, 0);
+  getresuid(&r, &e, &sv);
+  snprintf(d, sizeof d, "setresgid %d, setresuid %d: gid %d, resuid %d %d %d", g, u, getgid(), r, e, sv);
+  result(g == 0 && u == 0 && getgid() == 1000 && r == 1000 && e == 1000 && sv == 0,
+         "root may set any ids (setresgid, setresuid)", d);
+
+  errno = 0;
+  int u2 = setuid(2000);
+  int u2_err = errno;
+  errno = 0;
+  int gs = setgroups(0, NULL);
+  int gs_err = errno;
+  snprintf(d, sizeof d, "setuid(2000) %d/%s, setgroups %d/%s", u2, strerror(u2_err), gs, strerror(gs_err));
+  result(u2 == -1 && u2_err == EPERM && gs == -1 && gs_err == EPERM, "an unprivileged process may not", d);
+
+  int up = setresuid(-1, 0, -1);
+  int down = setuid(1000);  // privileged again: sets real, effective and saved
+  getresuid(&r, &e, &sv);
+  errno = 0;
+  int again = setresuid(-1, 0, -1);
+  int again_err = errno;
+  snprintf(d, sizeof d, "back to euid 0: %d, setuid(1000) %d: resuid %d %d %d, euid 0 again: %d/%s", up, down, r, e,
+           sv, again, strerror(again_err));
+  result(up == 0 && down == 0 && r == 1000 && e == 1000 && sv == 1000 && again == -1 && again_err == EPERM,
+         "the saved uid: regain root from it, or drop it for good", d);
+  return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds\n", argv[0]);
     return 2;
   }
   load_platform_api();

@@ -77,6 +77,11 @@ static const int trapped[] = {
   __NR_getxattr, __NR_lgetxattr, __NR_setxattr, __NR_lsetxattr,
   __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
   __NR_execve, __NR_execveat,
+  // credentials (cred.c)
+  __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid, __NR_getresuid,
+  __NR_getresgid, __NR_getgroups, __NR_setuid, __NR_setgid, __NR_setreuid,
+  __NR_setregid, __NR_setresuid, __NR_setresgid, __NR_setgroups,
+  __NR_setfsuid, __NR_setfsgid,
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -341,6 +346,12 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   } while (0)
 
   switch (nr) {
+    case __NR_getuid: case __NR_geteuid: case __NR_getgid: case __NR_getegid:
+    case __NR_getresuid: case __NR_getresgid: case __NR_getgroups:
+    case __NR_setuid: case __NR_setgid: case __NR_setreuid: case __NR_setregid:
+    case __NR_setresuid: case __NR_setresgid: case __NR_setgroups:
+    case __NR_setfsuid: case __NR_setfsgid:
+      return rt_cred_call(nr, a);
     // fds in the runtime's range (the filter traps these calls only for them)
     case __NR_ioctl:
       return rt_binder_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
