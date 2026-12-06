@@ -57,6 +57,45 @@ jobs:
             build/mos-run-android-arm64
             build/mos-bindertest-android-arm64
 
+  # M3 step 2: the VM's renderer (gfxstream's host renderer, render/build.sh)
+  # on Mesa's llvmpipe, and the guest's own EGL coming up on it.
+  renderer-x86_64:
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build and EGL dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build zlib1g-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/gfxstream
+            !build/gfxstream/out
+          key: gfxstream-x86_64-${{ hashFiles('render/build.sh') }}
+      - name: Build mos-render (gfxstream, once per pinned commits)
+        run: render/build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-x86_64
+          path: build
+      - name: M2b with the renderer on x86_64 Linux
+        run: |
+          cc -O2 -Wall -Wextra -Werror -fPIE -pie -o build/mos-run-host runtime/*.c
+          mkdir -p build/guest && tar -xzf build/guest-x86_64.tar.gz -C build/guest
+          chmod +x build/mos-bindertest-android-x86_64
+          MOS_RENDER="$PWD/build/mos-render" sh tests/m2b.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renderer-logs
+          path: |
+            build/guest/.mos/render.log
+            build/guest/.mos/pipe.log
+          if-no-files-found: ignore
+
   linux-arm64:
     # mos-bindertest (an Android program) comes from the x86_64 job: the NDK
     # has no arm64 Linux host.

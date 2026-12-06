@@ -114,6 +114,13 @@ long rt_binder_close_range(unsigned long first, unsigned long last, long flags);
 // through the root fd by guest processes). The server starts with a boot.
 #define RT_PIPE_SOCK "pipe"
 int rt_pipesrv_start(const char *dir);
+
+// ---- the goldfish address space device (asdev.c) ------------------------------
+// Each open is a memfd; the filter traps ioctl with these commands on any fd.
+#define RT_AS_NCMDS 5
+extern const unsigned int rt_as_cmds[RT_AS_NCMDS];
+long rt_as_open(long flags);
+long rt_as_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours
 long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range
 void rt_binder_reset(void);  // exec: forget every binder fd
 

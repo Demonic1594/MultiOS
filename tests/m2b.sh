@@ -6,15 +6,18 @@
 # (mos-run -a, like `adb shell`) see its properties, its servicemanager and
 # HIDL services, and the VM's goldfish pipe, the emulator HALs' channel to
 # the host (docs/M3.md): init's qemu-props gets the VM's boot properties
-# through it, and the guest's EGL reaches the host's renderer service.
+# through it, and the guest's EGL reaches the host's renderer service; and
+# the goldfish address space device, as the gralloc uses it.
 # Before that, the kernel behaviour init and zygote rely on,
 # as the runtime emulates it for the guest: capabilities, file owners, the
 # signal mask, unix socket names and peer credentials, mounts, kernel
 # tunables, file labels, the main thread's stack, the fds a process sees,
 # seccomp filters of its own (mos-bindertest kernel).
 #
-#   sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
+#   [MOS_RENDER=mos-render] sh tests/m2b.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
 #
+# With MOS_RENDER (a host program: render/mos_render.cpp) the VM boots with
+# its renderer (mos-run -g), and the guest's EGL must come up on it.
 # The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
 # copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
 # Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
@@ -97,7 +100,11 @@ if [ -n "$(vm_procs)" ]; then
 fi
 out="$G/data/local/tmp/m2b-boot.out"
 t0=$(now_ms)
-"$RUN" -b -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+if [ -n "${MOS_RENDER:-}" ]; then
+  "$RUN" -b -g "$MOS_RENDER" -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+else
+  "$RUN" -b -r "$G" /system/bin/init second_stage >"$out" 2>&1 &
+fi
 boot=$!
 i=0 state=
 while [ $i -lt 240 ]; do  # 60 s
@@ -155,9 +162,20 @@ i=0
 while [ $i -lt 20 ] && ! grep -q "QemuMiscPipe: heartbeat" "$G/.mos/pipe.log" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
 check "...and sent the host its heartbeat (QemuMiscPipe)" "$(cat "$G/.mos/pipe.log" 2>&1)" -F "QemuMiscPipe: heartbeat"
 egl=$(vm /data/local/tmp/mos-bindertest egl)
-check "the guest's own EGL (the emulator's) reaches the host's renderer service (opengles)" \
-  "$(cat "$G/.mos/pipe.log" 2>&1; echo "mos-bindertest egl: $egl")" \
-  -E 'mos-bindertest\[[0-9]+\] opengles: client flags 0, first call 10003 \(rcGetGLString\)'
+if [ -n "${MOS_RENDER:-}" ]; then
+  check "the guest's own EGL (the emulator's) comes up on the VM's renderer (gfxstream)" \
+    "mos-bindertest egl: $egl" -E 'eglInitialize 1 .*EGL 1\.4, [1-9][0-9]* configs'
+else
+  check "the guest's own EGL (the emulator's) reaches the host's renderer service (opengles)" \
+    "$(cat "$G/.mos/pipe.log" 2>&1; echo "mos-bindertest egl: $egl")" \
+    -E 'mos-bindertest\[[0-9]+\] opengles: client flags 0, first call 10003 \(rcGetGLString\)'
+fi
+asdev=$(vm /data/local/tmp/mos-bindertest asdev; echo "== exit $?")
+printf '%s\n' "$asdev" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$asdev" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$asdev" | grep -c '^  \[PASS\]')" -lt 4 ] || ! printf '%s\n' "$asdev" | grep -qx '== exit 0'; then
+  fail "the goldfish address space device (mos-bindertest asdev)" "$asdev"
+fi
 
 echo "== Power off =="
 kill $boot 2>/dev/null

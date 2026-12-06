@@ -17,17 +17,19 @@ phone inside an ordinary app targeting SDK 37. **M2b phase 1 done**
 and on the phone inside an ordinary app targeting SDK 37. **M2b phase 2**:
 on the whole Android 12 image, the boot gets through zygote into
 `system_server`, which then waits for SurfaceFlinger (graphics).
-**M3 graphics, step 1 done**, in CI and on the phone ([plan and notes](docs/M3.md),
-[results](docs/results/M3.md)): the VM's goldfish pipe, the channel the
-image's emulator HALs use to reach the emulator. The guest gets its boot
-properties through it, and its EGL reaches the (still missing) renderer.
-Next: M3 step 2, the renderer.
+**M3 graphics, step 2 done** on the development machine ([plan and
+notes](docs/M3.md), [results](docs/results/M3.md)): the VM's renderer
+(`mos-render`, gfxstream's host renderer) answers the guest's GL through the
+goldfish pipe, and on the full image SurfaceFlinger starts and the boot
+animation is rendered. Step 1 (the pipe) is done in CI and on the phone.
+Next: M3 step 3, the renderer on the phone.
 
 ## Run the tests on your phone (no PC needed)
 
 The kit runs the M1 test (real Android 12 programs from a guest tree), the
 M2 test (binder calls between guest processes) and the M2b test (the guest's
-own init boots, and since M3 the VM's goldfish pipe) from Termux.
+own init boots, and since M3 the VM's goldfish pipe and address space
+device) from Termux.
 
 1. In Termux (F-Droid/GitHub build): `termux-setup-storage`.
 2. On GitHub, open **Actions → ci → latest run on the `ccr-b1985c4b-nhun1l` branch → Artifacts** and

@@ -259,6 +259,12 @@ RT_NOSSP static int is_pipe_dev(const char *p) {
   return 0;
 }
 
+// The goldfish address space device (asdev.c), in a VM.
+RT_NOSSP static int is_as_dev(const char *p) {
+  if (!p || p[0] != '/' || rt_root_fd < 0) return 0;
+  return seq(strip_lead(p), "/dev/goldfish_address_space");
+}
+
 // /proc/<...>/attr/<name>: an LSM attribute file.
 RT_NOSSP static int is_lsm_attr(const char *p) {
   if (!p || p[0] != '/') return 0;
@@ -319,7 +325,7 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
   if (virt && is_proc_exe(p)) return G.exe_host;
-  if (virt && (binder_ctx(p) >= 0 || is_pipe_dev(p))) return "/dev/null";
+  if (virt && (binder_ctx(p) >= 0 || is_pipe_dev(p) || is_as_dev(p))) return "/dev/null";
   const char *pre = "", *rest = p;
   for (size_t i = 0; i < sizeof vm_files / sizeof *vm_files; i++)
     if (has_prefix(p, vm_files[i].path)) {
@@ -561,6 +567,7 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   int ctx = binder_ctx(path);
   if (ctx >= 0) return rt_binder_open(ctx, flags);
   if (is_pipe_dev(path)) return pipe_open(flags, b);
+  if (is_as_dev(path)) return rt_as_open(flags);
   if (is_lsm_attr(path)) return open_lsm_attr(flags);
   const char *se = in_selinuxfs(path);
   if (se) {
@@ -907,8 +914,12 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_seccomp:
       return guest_filter(nr, a);
     // fds in the runtime's range (the filter traps these calls only for them)
-    case __NR_ioctl:
+    // (and the address space device's commands on any fd)
+    case __NR_ioctl: {
+      long r = rt_as_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
+      if (r != -ENOSYS) return r;
       return rt_binder_ioctl((long)(unsigned int)a[0], (unsigned long)(unsigned int)a[1], a[2]);
+    }
     case __NR_mmap:
       if (a[3] & MAP_ANONYMOUS) break;
       a[4] = (long)(unsigned int)a[4];
@@ -1303,9 +1314,23 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(2));
   JEQ(SO_PEERCRED, TO_CHECK, 0);
   JEQ(SO_PEERSEC, TO_CHECK, TO_ALLOW);
+  // ioctl(): on the runtime's fds (binder), and with the goldfish address
+  // space's commands on any fd (its fds are memfds of the guest's: asdev.c).
+  if (rt_binder_ctl >= 0 || rt_root_fd >= 0) {
+    int fds = rt_binder_ctl >= 0, cmds = rt_root_fd >= 0 ? RT_AS_NCMDS : 0;
+    uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
+    JEQ(__NR_ioctl, 0, (fds ? 3 : 0) + 1 + (cmds ? cmds : 1));
+    if (fds) {
+      LD(ARG_LO(0));
+      JGE(lo, 0, 1);         // below the range: on to the command
+      JGE(hi, 0, TO_CHECK);  // in it: trap
+    }
+    LD(ARG_LO(1));
+    for (int k = 0; k < cmds; k++) JEQ(rt_as_cmds[k], TO_CHECK, k == cmds - 1 ? TO_ALLOW : 0);
+    if (!cmds) RET(SECCOMP_RET_ALLOW);
+  }
   if (rt_binder_ctl >= 0) {
     uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
-    fd_rule(b, __NR_ioctl, 0, lo, hi);
     fd_rule(b, __NR_mmap, 4, lo, hi);  // fd -1 (anonymous) is above the range
     fd_rule(b, __NR_close, 0, lo, hi);
     fd_rule(b, __NR_dup3, 1, lo, hi);

@@ -19,9 +19,14 @@
 //                    heartbeat and bootcomplete, random bytes to
 //                    get_random=N, "KO" to anything else
 //   GLProcessPipe    the 32-bit confirmation (100) in, a 64-bit process id out
-//   opengles         GLES and render-control calls: no renderer yet (M3 step
-//                    2), so it records the client's flags and first call, then
-//                    ends the stream
+//   opengles         GLES and render-control calls
+//   refcount         a color buffer's handle in; the buffer goes when it closes
+//
+// The last three belong to the VM's renderer when it has one (mos-run -g):
+// the server hands those connections over whole (render_proto.h), with what
+// the guest already wrote, and is out of them. Without one, GLProcessPipe is
+// answered here, opengles records the client's flags and first call, then
+// ends the stream, and refcount is no such service.
 //
 // Any other service is logged and its stream ended. The server ends a stream
 // by shutting it down for writing: the guest's reads see the end, and its
@@ -31,6 +36,7 @@
 // One single-threaded poll loop. Replies are small and sent whole.
 #define _GNU_SOURCE
 #include "rt.h"
+#include "render_proto.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,15 +50,16 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 enum { MAXCONN = 512, BUFCAP = 4096 };
-enum { S_NAME, S_PROPS, S_SENSORS, S_MISC, S_PROC, S_GL, S_IDLE, S_DRAIN };
+enum { S_NAME, S_PROPS, S_SENSORS, S_MISC, S_PROC, S_GL, S_REF, S_IDLE, S_DRAIN, S_GONE };
 
 struct conn {
-  int fd, svc;
+  int fd, svc, offered;  // offered: to the renderer already
   pid_t pid;
   char who[24];   // the guest process: its name (comm)
   char name[64];  // the service
@@ -173,6 +180,48 @@ static const char *rc_name(uint32_t op) {
   return op >= 10000 && op < 10000 + sizeof names / sizeof *names ? names[op - 10000] : "?";
 }
 
+// ---- the renderer ---------------------------------------------------------------------
+// Hand c (a graphics service) to the VM's renderer, with the bytes it holds.
+// 0 if the renderer took it (c is then S_GONE), -1 if there is none.
+static int hand_over(struct conn *c) {
+  if (c->offered || (c->svc != S_GL && c->svc != S_PROC && c->svc != S_REF)) return -1;
+  c->offered = 1;
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/%s", dir_fd, RENDER_SOCK);
+  if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a)) {
+    if (s >= 0) close(s);
+    return -1;
+  }
+  struct render_hello h = {.service = c->svc == S_GL     ? RENDER_OPENGLES
+                                     : c->svc == S_PROC ? RENDER_PROCESS
+                                                        : RENDER_REFCOUNT,
+                           .pid = c->pid,
+                           .n = (uint32_t)c->n};
+  snprintf(h.who, sizeof h.who, "%s", c->who);
+  struct iovec iov[2] = {{&h, sizeof h}, {c->buf, c->n}};
+  union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+  memset(&u, 0, sizeof u);
+  struct msghdr m = {.msg_iov = iov, .msg_iovlen = 2, .msg_control = u.b, .msg_controllen = sizeof u.b};
+  struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+  cm->cmsg_level = SOL_SOCKET;
+  cm->cmsg_type = SCM_RIGHTS;
+  cm->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cm), &c->fd, sizeof(int));
+  ssize_t w;
+  while ((w = sendmsg(s, &m, MSG_NOSIGNAL)) < 0 && errno == EINTR) {
+  }
+  close(s);
+  if (w != (ssize_t)(sizeof h + c->n)) {
+    plog(c, "hand-over to the renderer failed: %s", w < 0 ? strerror(errno) : "short write");
+    return -1;
+  }
+  plog(c, "handed to the renderer");
+  c->svc = S_GONE;
+  c->n = 0;
+  return 0;
+}
+
 // ---- connections -------------------------------------------------------------------
 static void start_service(struct conn *c, const char *name) {
   if (strncmp(name, "pipe:", 5)) {
@@ -183,7 +232,7 @@ static void start_service(struct conn *c, const char *name) {
   snprintf(c->name, sizeof c->name, "%s", name + 5);
   static const struct { const char *name; int svc; } svcs[] = {
     {"qemud:boot-properties", S_PROPS}, {"qemud:sensors", S_SENSORS},
-    {"QemuMiscPipe", S_MISC}, {"GLProcessPipe", S_PROC}, {"opengles", S_GL},
+    {"QemuMiscPipe", S_MISC}, {"GLProcessPipe", S_PROC}, {"opengles", S_GL}, {"refcount", S_REF},
   };
   for (size_t i = 0; i < sizeof svcs / sizeof *svcs; i++)
     if (!strcmp(c->name, svcs[i].name)) {
@@ -234,6 +283,7 @@ static size_t handle(struct conn *c) {
       return sizeof len + (size_t)len;
     }
     case S_PROC: {
+      if (!hand_over(c)) return 0;
       int32_t confirm;
       if (c->n < sizeof confirm) return 0;
       memcpy(&confirm, c->buf, sizeof confirm);
@@ -243,7 +293,13 @@ static size_t handle(struct conn *c) {
       c->svc = S_IDLE;
       return sizeof confirm;
     }
+    case S_REF:  // the renderer's alone
+      if (!hand_over(c)) return 0;
+      plog(c, "no renderer");
+      end_stream(c);
+      return c->n;
     case S_GL: {
+      if (!hand_over(c)) return 0;
       uint32_t w[3];  // client flags, then the first call's opcode and size
       if (c->n < sizeof w) return 0;
       memcpy(w, c->buf, sizeof w);
@@ -264,6 +320,7 @@ static void on_data(struct conn *c) {
     memmove(c->buf, c->buf + used, c->n - used);
     c->n -= used;
   }
+  if (!c->n) hand_over(c);  // a graphics service that sent only its name so far
   if (c->n == BUFCAP) {
     plog(c, "message too long");
     end_stream(c);
@@ -296,7 +353,7 @@ static void add_conn(int fd) {
 
 static void drop_conn(int i) {
   struct conn *c = conns[i];
-  if (c->svc != S_DRAIN && c->svc != S_NAME) plog(c, "closed");
+  if (c->svc != S_DRAIN && c->svc != S_NAME && c->svc != S_GONE) plog(c, "closed");
   close(c->fd);
   free(c);
   conns[i] = conns[--nconn];
@@ -323,6 +380,7 @@ static void serve(int life, int lfd) {
         c->n += (size_t)r;
         if (c->svc == S_DRAIN) c->n = 0;
         else on_data(c);
+        if (c->svc == S_GONE) drop_conn(i);  // the renderer has it now
       } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
         drop_conn(i);
       }

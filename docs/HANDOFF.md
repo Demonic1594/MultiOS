@@ -123,6 +123,21 @@ Full design: `docs/DESIGN.md`.
   `opengles`). On the full image, surfaceflinger's first call reaches the
   server; it then aborts for want of a renderer. The camera provider 2.4
   needs `/dev/goldfish_address_space`.
+- **M3 step 2 (the renderer): DONE on the development machine**
+  (`docs/M3.md`, `docs/results/M3.md`): `mos-render` (`render/mos_render.cpp`,
+  built by `render/build.sh` with gfxstream pinned) is gfxstream's host
+  renderer, headless on the host's EGL (Mesa llvmpipe). `mos-run -b -g
+  RENDERER` starts it on `.mos/render`; the pipe server hands it each
+  `opengles`, `GLProcessPipe` and `refcount` connection (the fd and what was
+  already read: `runtime/render_proto.h`). Frames: `.mos/screen.png`; log:
+  `.mos/render.log`. `/dev/goldfish_address_space` is emulated
+  (`runtime/asdev.c`: a memfd per open, ioctls trapped by command number):
+  the gralloc's buffer memory. On the full image SurfaceFlinger starts and
+  the boot animation renders (~12 fps on llvmpipe); system_server then
+  stops at `/dev/input` (step 4). `tests/m2b.sh`: 39 checks (the address
+  space device; with `MOS_RENDER` set, the guest's EGL comes up on the
+  renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
+  (cached) and runs m2b with the renderer.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked
@@ -151,10 +166,10 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 step 2 (`docs/M3.md`): the renderer behind `opengles` (gfxstream's
-   host renderer on SwiftShader, on the development machine first), so
-   SurfaceFlinger starts and hwcomposer's frames can be saved; settle
-   `goldfish_address_space` and where the renderer runs on the phone.
+1. M3 step 3 (`docs/M3.md`): the renderer on the phone. gfxstream built
+   with the NDK, run in the app's process (it owns the SurfaceView's
+   window), accepting the same hand-overs on `.mos/render`; then step 4
+   (frames into the SurfaceView, `/dev/input` for system_server).
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:
@@ -166,6 +181,12 @@ screen; M5 the P0 identity features.
 
 ## Local development
 - NDK r27c: `ANDROID_NDK_HOME=... ci/build.sh`.
+- The renderer (Linux): `render/build.sh` (gfxstream at pinned commits,
+  ~20 min the first time; needs ninja, g++, libegl-dev, libgles-dev,
+  zlib1g-dev, and Mesa's EGL at run time), then
+  `MOS_RENDER=$PWD/build/mos-render sh tests/m2b.sh ...`, or boot a full
+  tree with `mos-run -b -g build/mos-render -r TREE /system/bin/init
+  second_stage` and watch `TREE/.mos/screen.png`.
 - Guest tree: `ci/guest.sh x86_64 WORKDIR` (downloads ~630 MB, checks SHA-1),
   then `sh tests/m1.sh build/mos-run-host GUEST_DIR`,
   `sh tests/m2.sh build/mos-run-host GUEST_DIR build/mos-bindertest-android-x86_64`

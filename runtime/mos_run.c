@@ -1,6 +1,6 @@
 // mos-run: start a guest program from a guest root, without execve.
 //
-//   mos-run -r GUEST_ROOT [-b|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...
+//   mos-run -r GUEST_ROOT [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...
 //
 // PROGRAM is a guest path (e.g. /system/bin/toybox). It is mapped by our own
 // ELF loader together with its interpreter (the guest's /system/bin/linker64),
@@ -8,13 +8,16 @@
 // process sees the guest tree as "/". /proc and /sys stay the host's; /dev is
 // the guest's except the host device nodes that work the same in a VM
 // (intercept.c). With -b, PROGRAM is the VM's init (/system/bin/init
-// second_stage): the VM boots, with an empty /dev and process table.
+// second_stage): the VM boots, with an empty /dev and process table; -g
+// gives it a GPU, the renderer program (render/mos_render.cpp) the pipe
+// server hands the guest's graphics connections to.
 //
 // With -a, PROGRAM joins the VM running in GUEST_ROOT (its binder, as
 // `adb shell` would). mos-run stays behind as the keeper of the guest
 // processes it starts (keep()).
 #define _GNU_SOURCE
 #include "rt.h"
+#include "render_proto.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -34,9 +37,10 @@
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: mos-run -r GUEST_ROOT [-b|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
+          "usage: mos-run -r GUEST_ROOT [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
           "  -r ROOT   guest root directory (default: $MOS_GUEST_ROOT)\n"
           "  -b        boot: PROGRAM is the VM's init (fresh /dev and process table)\n"
+          "  -g PROG   with -b: the VM's renderer (a host program: mos-render)\n"
           "  -a        attach: run PROGRAM in the VM running in ROOT (booted with -b)\n"
           "  -C DIR    guest working directory (default: /)\n"
           "  -e N=V    set a guest environment variable (repeatable)\n"
@@ -171,6 +175,56 @@ static void setup_pipe(int verbose) {
   else if (verbose) fprintf(stderr, "mos-run: pipe server listening in %s\n", dir);
 }
 
+// A boot with -g also starts the VM's renderer (render/mos_render.cpp), a
+// host program: it gets a socket listening on .mos/render (bound here, so
+// it is there before the guest's first graphics connection), a life line
+// like the pipe server's, and the .mos directory. Detached the same way.
+static int render_life = -1;
+
+static void setup_render(const char *prog, int verbose) {
+  char dir[PATH_MAX], lfd_s[16], life_s[16];
+  snprintf(dir, sizeof dir, "%s/.mos", root);
+  int dfd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC), sv[2] = {-1, -1};
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/%s", dfd, RENDER_SOCK);
+  if (dfd < 0 || s < 0 || (unlinkat(dfd, RENDER_SOCK, 0) && errno != ENOENT) ||
+      bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 64) ||
+      socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) {
+    fprintf(stderr, "mos-run: no renderer: %s\n", strerror(errno));
+    if (s >= 0) close(s);
+    if (dfd >= 0) close(dfd);
+    return;
+  }
+  close(dfd);
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (fork() != 0) _exit(0);
+    setsid();
+    // Its two ends survive the exec; nothing else of the keeper's does.
+    fcntl(s, F_SETFD, 0);
+    fcntl(sv[0], F_SETFD, 0);
+    snprintf(lfd_s, sizeof lfd_s, "%d", s);
+    snprintf(life_s, sizeof life_s, "%d", sv[0]);
+    execl(prog, prog, lfd_s, life_s, dir, (char *)NULL);
+    fprintf(stderr, "mos-run: renderer %s: %s\n", prog, strerror(errno));
+    _exit(127);
+  }
+  close(s);
+  close(sv[0]);
+  int st;
+  while (pid > 0 && waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  if (pid < 0) {
+    close(sv[1]);
+    fprintf(stderr, "mos-run: no renderer: %s\n", strerror(errno));
+    return;
+  }
+  render_life = sv[1];
+  if (verbose) fprintf(stderr, "mos-run: renderer %s listening in %s\n", prog, dir);
+}
+
 // ---- the VM's processes ---------------------------------------------------------
 // The guest's first process is a child of mos-run, which stays behind as the
 // keeper of the VM's processes: a subreaper, so the guest processes their
@@ -260,6 +314,7 @@ static void start_vm(int boot) {
   }
   for (size_t k = 0; k < sizeof stop_sigs / sizeof *stop_sigs; k++) signal(stop_sigs[k], SIG_DFL);
   if (pipe_life >= 0) close(pipe_life);
+  if (render_life >= 0) close(render_life);
   prctl(PR_SET_CHILD_SUBREAPER, boot, 0, 0, 0);
   prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);  // the keeper killed: the VM goes too
   if (getppid() != keeper) _exit(127);
@@ -293,7 +348,7 @@ static void resolve_program(const char *prog, const char *cwd, char *out, size_t
 }
 
 int main(int argc, char **argv) {
-  const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL;
+  const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL, *renderer = NULL;
   int verbose = 0, boot = 0, attach = 0, i = 1;
   char *extra_env[64];
   int nextra = 0;
@@ -307,10 +362,11 @@ int main(int argc, char **argv) {
     if (!strcmp(o, "-r")) root_arg = argv[++i];
     else if (!strcmp(o, "-C")) cwd = argv[++i];
     else if (!strcmp(o, "-0")) argv0 = argv[++i];
+    else if (!strcmp(o, "-g")) renderer = argv[++i];
     else if (!strcmp(o, "-e") && nextra < 64) extra_env[nextra++] = argv[++i];
     else usage();
   }
-  if (i >= argc || !root_arg || (boot && attach)) usage();
+  if (i >= argc || !root_arg || (boot && attach) || (renderer && !boot)) usage();
   if (cwd[0] != '/') die("-C wants an absolute guest path, not %s%s", cwd, "");
 
   char rootbuf[PATH_MAX];
@@ -387,6 +443,7 @@ int main(int argc, char **argv) {
   if (vm) fprintf(stderr, "mos-run: no VM state in %s/.mos: %s\n", root, strerror(-vm));
   if (boot && !vm) rt_vm_boot(root);
   setup_binder(verbose, boot ? VM_BOOT : attach ? VM_ATTACH : VM_OWN);
+  if (boot && !vm && renderer) setup_render(renderer, verbose);
   if (boot && !vm) setup_pipe(verbose);
   start_vm(boot);
 

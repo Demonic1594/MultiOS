@@ -13,7 +13,11 @@
 //                                (DIR: a writable guest directory); same output
 //   mos-bindertest egl           eglInitialize with the guest's own EGL (the
 //                                emulator's, through the goldfish pipe: tests/m2b.sh
-//                                reads what reached the VM's pipe server)
+//                                reads what reached the VM's pipe server), and the
+//                                number of configs the renderer offers
+//   mos-bindertest asdev         the goldfish address space device, as Android 12's
+//                                gralloc uses it (block, host pings, a mapping
+//                                another process shares, freeing); same output
 //
 // The client checks: lookup through servicemanager, ping, a call with the
 // caller's pid/uid as the driver reports them (also after the caller changes
@@ -33,6 +37,7 @@
 #include <grp.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
@@ -44,6 +49,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -707,27 +713,106 @@ static int egl(void) {
   }
   void *(*get_display)(void *) = (void *(*)(void *))dlsym(h, "eglGetDisplay");
   unsigned (*initialize)(void *, int *, int *) = (unsigned (*)(void *, int *, int *))dlsym(h, "eglInitialize");
+  unsigned (*get_configs)(void *, void **, int, int *) =
+      (unsigned (*)(void *, void **, int, int *))dlsym(h, "eglGetConfigs");
   int (*get_error)(void) = (int (*)(void))dlsym(h, "eglGetError");
-  if (!get_display || !initialize || !get_error) {
+  if (!get_display || !initialize || !get_configs || !get_error) {
     printf("libEGL.so: missing symbols\n");
     return 1;
   }
   void *d = get_display(NULL);  // EGL_DEFAULT_DISPLAY
-  int major = 0, minor = 0;
+  int major = 0, minor = 0, configs = 0;
   unsigned ok = initialize(d, &major, &minor);
-  printf("eglGetDisplay %s, eglInitialize %u (error %#x), EGL %d.%d\n", d ? "ok" : "none", ok, get_error(), major,
-         minor);
+  int error = get_error();
+  if (ok) get_configs(d, NULL, 0, &configs);
+  printf("eglGetDisplay %s, eglInitialize %u (error %#x), EGL %d.%d, %d configs\n", d ? "ok" : "none", ok, error,
+         major, minor, configs);
   return 0;
+}
+
+// ---- the goldfish address space device ----------------------------------------------
+// goldfish-opengl's goldfish_address_space_android.impl, which the gralloc
+// HALs (allocator3, mapper3) use for every buffer's memory.
+struct as_allocate { uint64_t size, offset, phys_addr; };
+struct as_ping {
+  uint64_t offset, size, metadata;
+  uint32_t version, wait_fd, wait_flags, direction;
+};
+#define AS_ALLOCATE_BLOCK _IOWR('G', 10, struct as_allocate)
+#define AS_DEALLOCATE_BLOCK _IOWR('G', 11, uint64_t)
+#define AS_PING _IOWR('G', 12, struct as_ping)
+
+static long as_ping(int fd, uint64_t offset, uint64_t size, uint64_t metadata, uint64_t *reply) {
+  struct as_ping p = {.offset = offset, .size = size, .metadata = metadata, .version = sizeof p};
+  long r = ioctl(fd, AS_PING, &p);
+  *reply = p.metadata;
+  return r < 0 ? -errno : r;
+}
+
+static int asdev(void) {
+  char d[256];
+  int fd = open("/dev/goldfish_address_space", O_RDWR | O_CLOEXEC);
+  uint64_t reply = 1;
+  long r = fd < 0 ? -errno : as_ping(fd, 0, 0, 5 /* the host memory allocator */, &reply);
+  snprintf(d, sizeof d, "open %s, ping %ld, reply %llu", fd < 0 ? strerror(errno) : "ok", r,
+           (unsigned long long)reply);
+  result(fd >= 0 && r == 0 && reply == 0, "/dev/goldfish_address_space opens as the host memory allocator", d);
+  if (fd < 0) return 1;
+
+  // hostMalloc(): a block, the host told, the block mapped through the fd.
+  struct as_allocate a = {.size = 256};
+  r = ioctl(fd, AS_ALLOCATE_BLOCK, &a) < 0 ? -errno : 0;
+  long pr = r ? r : as_ping(fd, a.offset, a.size, 1 /* allocate */, &reply);
+  unsigned char *m = r ? MAP_FAILED : mmap(NULL, a.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)a.offset);
+  snprintf(d, sizeof d, "allocate %ld: %llu bytes at offset %#llx (physical %#llx), ping %ld reply %llu, mmap %s", r,
+           (unsigned long long)a.size, (unsigned long long)a.offset, (unsigned long long)a.phys_addr, pr,
+           (unsigned long long)reply, m == MAP_FAILED ? strerror(errno) : "ok");
+  result(!r && a.size >= 256 && a.offset && a.phys_addr > a.offset && !pr && !reply && m != MAP_FAILED,
+         "a block, as gralloc allocates a buffer's memory", d);
+  if (m == MAP_FAILED) return 1;
+
+  // Another process maps the same block through its copy of the fd (the
+  // mapper, given the buffer's handle), sees what this one wrote and writes back.
+  memset(m, 0x5a, a.size);
+  pid_t pid = fork();
+  if (pid == 0) {
+    unsigned char *c = mmap(NULL, a.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)a.offset);
+    if (c == MAP_FAILED || c[0] != 0x5a || c[a.size - 1] != 0x5a) _exit(1);
+    c[0] = 0xa5;
+    _exit(0);
+  }
+  int st = -1;
+  if (pid > 0) waitpid(pid, &st, 0);
+  snprintf(d, sizeof d, "the other process %s, wrote back %#x", WIFEXITED(st) && !WEXITSTATUS(st) ? "saw it" : "did not",
+           m[0]);
+  result(WIFEXITED(st) && !WEXITSTATUS(st) && m[0] == 0xa5, "...and another process shares it through the fd", d);
+
+  // hostFree(): the host told, the block unmapped and given back (twice: an error).
+  munmap(m, a.size);
+  pr = as_ping(fd, a.offset, 0, 2 /* unallocate */, &reply);
+  uint64_t off = a.offset;
+  r = ioctl(fd, AS_DEALLOCATE_BLOCK, &off) < 0 ? -errno : 0;
+  long again = ioctl(fd, AS_DEALLOCATE_BLOCK, &off) < 0 ? -errno : 0;
+  int other = open("/dev/goldfish_address_space", O_RDWR | O_CLOEXEC);
+  uint64_t oreply = 0;
+  long o = other < 0 ? -errno : as_ping(other, 0, 0, 1 /* media: no host for it */, &oreply);
+  snprintf(d, sizeof d, "ping %ld reply %llu, deallocate %ld, again %ld; another subdevice: %ld", pr,
+           (unsigned long long)reply, r, again, o);
+  result(!pr && !reply && !r && again == -EINVAL && o < 0, "freeing it; subdevices without a host are refused", d);
+  if (other >= 0) close(other);
+  close(fd);
+  return fails != 0;
 }
 
 int main(int argc, char **argv) {
   self_exe = argv[0];
   if (argc == 2 && !strcmp(argv[1], "egl")) return egl();
+  if (argc == 2 && !strcmp(argv[1], "asdev")) return asdev();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {
-    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl\n", argv[0]);
+    fprintf(stderr, "usage: %s serve|client NAME | creds | kernel DIR | egl | asdev\n", argv[0]);
     return 2;
   }
   load_platform_api();
