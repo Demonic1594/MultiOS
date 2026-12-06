@@ -28,12 +28,15 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * Runs the milestone tests from inside an ordinary app: M1, the loader
  * (tests/m1.sh), then M2, binder between guest processes (tests/m2.sh), then
  * M2b, the guest's own init booting (tests/m2b.sh), without and then with the
- * VM's renderer (M3: gfxstream on the phone's GPU).
+ * VM's renderer (M3: gfxstream on the phone's GPU). With the renderer the
+ * guest's SurfaceFlinger and boot animation start, and the app shows the VM's
+ * display in its window ({@link VmDisplay}) while m2b.sh holds the VM up.
  *
  * <p>The only files the app executes are mos-run and mos-render, shipped as
  * lib/ABI/libmosrun.so and libmosrender.so and unpacked by Android into the
@@ -44,13 +47,18 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>Output goes to the screen, logcat (tag MultiOS), files/test-out.txt (read
  * by CI through run-as, with files/test-done holding the exit status: 0 if
- * every test passed) and Download/multios-app-out.txt.
+ * every test passed) and Download/multios-app-out.txt. The last frame the
+ * window drew goes to files/display.png.
  */
 public class Main extends Activity {
   private static final String TAG = "MultiOS";
 
+  /** Seconds m2b.sh keeps the VM up for the window, once frames come. */
+  private static final String DISPLAY_HOLD = "15";
+
   private TextView text;
   private ScrollView scroll;
+  private VmDisplay display;
   private final StringBuilder output = new StringBuilder();
   private volatile boolean running;
 
@@ -80,7 +88,11 @@ public class Main extends Activity {
     scroll = new ScrollView(this);
     scroll.addView(text);
 
+    display = new VmDisplay(this);
+    display.setVisibility(View.GONE);  // until a VM with a renderer boots
+
     root.addView(buttons);
+    root.addView(display, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     setContentView(root);
     start();
@@ -167,13 +179,33 @@ public class Main extends Activity {
       line("");
       line("#### " + t[0]);
       ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
-      if (!t[1].isEmpty()) pb.environment().put("MOS_RENDER", t[1]);
+      boolean shown = !t[1].isEmpty();
+      if (shown) {
+        pb.environment().put("MOS_RENDER", t[1]);
+        pb.environment().put("MOS_DISPLAY_HOLD", DISPLAY_HOLD);
+        runOnUiThread(() -> display.setVisibility(View.VISIBLE));
+        display.start(guest.getPath() + "/.mos/display");
+      }
       Process p = pb.start();
       try (BufferedReader r = new BufferedReader(
           new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
         for (String s; (s = r.readLine()) != null; ) line(s);
       }
       int st = p.waitFor();
+      if (shown) {
+        display.stop();
+        long n = display.frames();
+        double lit = display.litFraction();
+        if (n > 0 && lit > 0) {
+          line(String.format(Locale.ROOT, "  [PASS] the app's window drew the VM's frames: %d, %.1f a second;"
+              + " the last one %.1f%% lit (files/display.png)", n, display.fps(), 100 * lit));
+        } else {
+          line("  [FAIL] the app's window drew the VM's frames: " + n + " drawn, the last one "
+              + (n > 0 ? "black" : "none") + " (" + display.status() + ")");
+          if (st == 0) st = 1;
+        }
+        display.saveLast(new File(files, "display.png"));
+      }
       line("(" + t[0] + " exit status " + st + ")");
       if (status == 0) status = st;
     }

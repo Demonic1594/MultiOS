@@ -18,7 +18,11 @@
 #
 # With MOS_RENDER (a host program: render/mos_render.cpp) the VM boots with
 # its renderer (mos-run -g), and the guest's EGL must come up on it and draw
-# (a pbuffer cleared and read back).
+# (a pbuffer cleared and read back); then SurfaceFlinger must start on it, the
+# boot animation too, and their frames reach the renderer's display. With
+# MOS_DISPLAY_HOLD=SECONDS as well, an app shows that display (.mos/display,
+# as the test app does): it must take frames, and the VM stays up that many
+# seconds more, so a person sees the boot animation in the app's window.
 # The guest tree needs init and its files (ci/guest.sh). MOS_BINDERTEST is
 # copied into the guest as /data/local/tmp/mos-bindertest. Works in bash,
 # Termux and Android's mksh (adb shell). Prints RESULT: PASS or RESULT: FAIL
@@ -41,10 +45,10 @@ fail() {
 }
 guest() { "$RUN" -r "$G" "$@" 2>&1; }  # a VM of its own
 vm() { "$RUN" -a -r "$G" "$@" 2>&1; }  # a process in the booted VM
-check() {
-  name=$1 out=$2
+check() {  # (not "out": that is mos-run's output file, named at the end)
+  name=$1 got=$2
   shift 2
-  if printf '%s\n' "$out" | grep -q "$@"; then pass "$name"; else fail "$name" "$out"; fi
+  if printf '%s\n' "$got" | grep -q "$@"; then pass "$name"; else fail "$name" "$got"; fi
 }
 same() {
   if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "got: $2
@@ -184,6 +188,38 @@ printf '%s\n' "$asdev" | grep -E '^  \[(PASS|FAIL)\]'
 fails=$((fails + $(printf '%s\n' "$asdev" | grep -c '^  \[FAIL\]')))
 if [ "$(printf '%s\n' "$asdev" | grep -c '^  \[PASS\]')" -lt 4 ] || ! printf '%s\n' "$asdev" | grep -qx '== exit 0'; then
   fail "the goldfish address space device (mos-bindertest asdev)" "$asdev"
+fi
+
+if [ -n "${MOS_RENDER:-}" ]; then
+  echo "== The VM's display (M3) =="
+  # Init starts SurfaceFlinger and the emulator's composer and gralloc, and
+  # SurfaceFlinger the boot animation; a software renderer takes a while.
+  i=0 sf= ba=
+  while [ $i -lt 480 ]; do  # 120 s
+    sf=$(vm /system/bin/getprop init.svc.surfaceflinger)
+    ba=$(vm /system/bin/getprop init.svc.bootanim)
+    [ "$sf $ba" = "running running" ] && grep -q "first frame" "$G/.mos/render.log" 2>/dev/null && break
+    sleep 0.25
+    i=$((i + 1))
+  done
+  t2=$(now_ms)
+  same "init started SurfaceFlinger, on the VM's renderer (init.svc.surfaceflinger)" "$sf" "running"
+  same "...and SurfaceFlinger the boot animation (init.svc.bootanim)" "$ba" "running"
+  check "the frames they compose reach the renderer's display (the composer posts them)" \
+    "$(grep 'mos-render: ' "$G/.mos/render.log" 2>&1 | tail -8)" -F "first frame: display 0"
+  echo "  [INFO] boot to the first frame: $((t2 - t0)) ms"
+  if [ -n "${MOS_DISPLAY_HOLD:-}" ]; then
+    i=0
+    while [ $i -lt 120 ] && ! grep -q "display: the app took frame 1 " "$G/.mos/render.log" 2>/dev/null; do
+      sleep 0.25
+      i=$((i + 1))
+    done
+    check "an app's window shows them (.mos/display: the app took a frame)" \
+      "$(grep 'mos-render: display' "$G/.mos/render.log" 2>&1)" -F "display: the app took frame 1 "
+    echo "  [INFO] showing the boot animation for ${MOS_DISPLAY_HOLD} s"
+    sleep "$MOS_DISPLAY_HOLD"
+    echo "  [INFO] $(grep 'display: the app took frame' "$G/.mos/render.log" | tail -1 | sed 's/^.*display: //') (logged at 1, 10, 100, 200...)"
+  fi
 fi
 
 echo "== Power off =="

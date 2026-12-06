@@ -3,8 +3,9 @@
 # image (checksums from the SDK repository manifest): the programs the M1, M2
 # and M2b tests run (M2b: init, what it runs before servicemanager,
 # hwservicemanager and lshal for HIDL, and qemu-props and the emulator's EGL
-# for the goldfish pipe), their libraries, the guest's dynamic linker and its
-# selinuxfs view.
+# for the goldfish pipe; M3: SurfaceFlinger, the boot animation and the
+# emulator's composer and gralloc, with the HAL libraries they load), their
+# libraries, the guest's dynamic linker and its selinuxfs view.
 # Output: build/guest-<arch>.tar.gz (symlinks preserved).
 #
 #   ci/guest.sh x86_64|arm64 [WORKDIR]
@@ -31,11 +32,17 @@ python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" \
          /system/bin/servicemanager /system/bin/service /system/lib64/libbinder_ndk.so \
          /system/bin/init /system/bin/ueventd /system/bin/apexd /system/bin/toolbox \
          /system/bin/bootstrap/linkerconfig /system/bin/boringssl_self_test64 \
-         /vendor/bin/boringssl_self_test64 /system/bin/bpfloader \
+         /vendor/bin/boringssl_self_test64 /apex/com.android.conscrypt/bin/boringssl_self_test64 \
+         /system/bin/bpfloader \
          /system/bin/hwservicemanager /system/bin/lshal \
          /vendor/bin/qemu-props /system/lib64/libEGL.so /system/lib64/libGLESv1_CM.so \
          /system/lib64/libGLESv2.so /vendor/lib64/egl/libEGL_emulation.so \
          /vendor/lib64/egl/libGLESv1_CM_emulation.so /vendor/lib64/egl/libGLESv2_emulation.so \
+         /system/bin/surfaceflinger /system/bin/bootanimation /system/framework/framework-res.apk \
+         /vendor/bin/hw/android.hardware.graphics.composer@2.3-service \
+         /vendor/bin/hw/android.hardware.graphics.allocator@3.0-service \
+         /vendor/lib64/hw/hwcomposer.ranchu.so \
+         /vendor/lib64/hw/android.hardware.graphics.mapper@3.0-impl-ranchu.so \
   --out "$work/mini"
 rm -f "$work/$img_dir"
 tar -C "$work/mini" -czf "build/guest-$arch.tar.gz" .

@@ -7,7 +7,8 @@
 // graphics connection to (runtime/render_proto.h). The renderer draws with
 // the host's EGL and GLES (egl2egl: Mesa on a Linux machine; the phone's own
 // driver later), and composes the guest's display itself (host composition):
-// the frames are saved to .mos/screen.png.
+// the frames go to the app that shows the VM (.mos/display:
+// runtime/display_proto.h), and twice a second to .mos/screen.png.
 //
 //   mos-render [-s WIDTHxHEIGHT] LISTEN_FD LIFE_FD DIR
 //
@@ -33,14 +34,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -54,8 +59,13 @@
 #include "render-utils/Renderer.h"
 
 extern "C" {
+#include "display_proto.h"
 #include "render_proto.h"
 }
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 1u
+#endif
 
 using gfxstream::RenderChannel;
 using IoResult = RenderChannel::IoResult;
@@ -100,11 +110,45 @@ static bool recv_all(int fd, void *p, size_t n) {
 }
 
 // ---- the display ------------------------------------------------------------------
-// The renderer calls this from its own thread before it shows each frame the
-// guest composed. The latest one goes to DIR/screen.png, at most twice a
-// second (written aside, then renamed, so a reader never sees half of one).
+// The renderer calls on_post from its own thread before it shows each frame
+// the guest composed. The frames go to the app that shows the VM (DIR/display,
+// runtime/display_proto.h) and, at most twice a second, to DIR/screen.png
+// (written aside, then renamed, so a reader never sees half of one).
+//
+// The renderer reads frames back asynchronously (a ring of pixel buffers):
+// on_post says a frame was shown, and the pixels come from its read-pixels
+// callback, called off the render thread, rows top to bottom (the callback's
+// own ydir describes its argument, which async readback leaves empty). One
+// thread, out(), does that for each frame someone wants: straight into a
+// free slot of the app's shared memory, and a copy for the PNG.
 static const gfxstream::RendererPtr *renderer;
 static std::atomic<unsigned long> frames;
+static int disp_w, disp_h;  // the display's size (main)
+
+static std::mutex out_lock;
+static std::condition_variable out_cv;
+static bool out_frame;  // a frame was shown since out() last looked
+
+// The app showing the display: its connection and the frames' shared memory
+// (gone when the last of the display thread and out() lets go of it).
+struct App {
+  int fd = -1;
+  unsigned char *mem = nullptr;
+  size_t slot_bytes = 0;
+  bool held[DISPLAY_SLOTS] = {};  // app_lock: written, not yet released
+  unsigned long sent = 0, taken = 0;
+  ~App() {
+    if (mem) munmap(mem, slot_bytes * DISPLAY_SLOTS);
+    if (fd >= 0) close(fd);
+  }
+};
+static std::mutex app_lock;
+static std::shared_ptr<App> app;  // app_lock
+
+static std::mutex shot_lock;
+static std::condition_variable shot_cv;
+static bool shot_wanted;
+static std::vector<unsigned char> shot_px;
 
 static void put32(std::vector<unsigned char> &v, uint32_t x) {
   for (int s = 24; s >= 0; s -= 8) v.push_back((unsigned char)(x >> s));
@@ -147,52 +191,162 @@ static void save_png(const char *path, int w, int h, const unsigned char *px) {
   if (fclose(f) == 0) rename(tmp.c_str(), path);
 }
 
-// The renderer reads frames back asynchronously (a ring of pixel buffers):
-// the callback says a frame was shown, and the pixels come from its
-// read-pixels callback, called off the render thread, rows top to bottom
-// (the callback's own ydir describes its argument, which async readback
-// leaves empty). A saver thread does that and writes the PNG.
-static std::mutex shot_lock;
-static std::condition_variable shot_cv;
-static bool shot_wanted;
-static int shot_w, shot_h;
-
 static void saver() {
   std::vector<unsigned char> px;
   for (;;) {
-    int w, h;
     {
       std::unique_lock<std::mutex> g(shot_lock);
       shot_cv.wait(g, [] { return shot_wanted; });
       shot_wanted = false;
-      w = shot_w, h = shot_h;
+      px.swap(shot_px);
     }
-    px.resize((size_t)w * h * 4);
-    (*renderer)->getReadPixelsCallback()(px.data(), (uint32_t)px.size(), 0);
     if (getenv("MOS_RENDER_DEBUG")) {
       size_t nz = 0;
       for (unsigned char b : px) nz += b != 0;
       say("frame %lu: %zu nonzero bytes", frames.load(), nz);
     }
-    save_png((dir + "/screen.png").c_str(), w, h, px.data());
+    save_png((dir + "/screen.png").c_str(), disp_w, disp_h, px.data());
+  }
+}
+
+static void out() {
+  const size_t bytes = (size_t)disp_w * disp_h * 4;
+  std::vector<unsigned char> px(bytes);
+  struct timespec last = {0, 0};
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> g(out_lock);
+      out_cv.wait(g, [] { return out_frame; });
+      out_frame = false;
+    }
+    unsigned long seq = frames.load();
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    bool shot = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 >= 500;
+    std::shared_ptr<App> a;
+    int slot = -1;
+    {
+      std::lock_guard<std::mutex> g(app_lock);
+      for (unsigned i = 0; app && i < DISPLAY_SLOTS; i++) {
+        if (!app->held[i]) {
+          slot = (int)i;
+          app->held[i] = true;
+          a = app;
+          break;
+        }
+      }
+    }
+    if (!a && !shot) continue;  // no one wants this frame (or the app holds every slot)
+    unsigned char *dst = a ? a->mem + (size_t)slot * a->slot_bytes : px.data();
+    (*renderer)->getReadPixelsCallback()(dst, (uint32_t)bytes, 0);
+    if (shot) {
+      last = now;
+      std::lock_guard<std::mutex> g(shot_lock);
+      shot_px.assign(dst, dst + bytes);
+      shot_wanted = true;
+      shot_cv.notify_one();
+    }
+    if (a) {
+      struct display_msg m = {DISPLAY_FRAME, (uint32_t)slot, (uint32_t)seq, 0};
+      std::lock_guard<std::mutex> g(app_lock);
+      if (send(a->fd, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m) a->sent++;
+      else a->held[slot] = false;  // gone: the display thread will see it
+    }
   }
 }
 
 static void on_post(void *, uint32_t display, int w, int h, int, int format, int type, unsigned char *) {
   unsigned long n = ++frames;
-  static struct timespec last;
-  struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  bool first = n == 1;
-  if (first) say("first frame: display %u, %dx%d (format %#x, type %#x)", display, w, h, format, type);
+  if (n == 1) say("first frame: display %u, %dx%d (format %#x, type %#x)", display, w, h, format, type);
   else if (n % 100 == 0) say("%lu frames", n);
-  long ms = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000;
-  if (display != 0 || (!first && ms < 500)) return;
-  last = now;
-  std::lock_guard<std::mutex> g(shot_lock);
-  shot_wanted = true;
-  shot_w = w, shot_h = h;
-  shot_cv.notify_one();
+  if (display != 0 || w != disp_w || h != disp_h) return;
+  std::lock_guard<std::mutex> g(out_lock);
+  out_frame = true;
+  out_cv.notify_one();
+}
+
+// A new app: the frames' shared memory, and the hello with it.
+static std::shared_ptr<App> new_app(int c) {
+  auto a = std::make_shared<App>();
+  a->fd = c;
+  a->slot_bytes = (size_t)disp_w * disp_h * 4;
+  size_t bytes = a->slot_bytes * DISPLAY_SLOTS;
+  int m = (int)syscall(SYS_memfd_create, "mos-display", MFD_CLOEXEC);
+  if (m < 0 || ftruncate(m, (off_t)bytes) < 0) {
+    say("display: no shared memory for the frames: %s", strerror(errno));
+    if (m >= 0) close(m);
+    return nullptr;
+  }
+  void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, m, 0);
+  if (mem == MAP_FAILED) {
+    say("display: mmap: %s", strerror(errno));
+    close(m);
+    return nullptr;
+  }
+  a->mem = static_cast<unsigned char *>(mem);
+  struct display_hello h = {DISPLAY_MAGIC, DISPLAY_VERSION, (uint32_t)disp_w, (uint32_t)disp_h,
+                            (uint32_t)disp_w * 4, DISPLAY_SLOTS, (uint32_t)a->slot_bytes, 0};
+  struct iovec iov = {&h, sizeof h};
+  char ctl[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr mh = {};
+  mh.msg_iov = &iov;
+  mh.msg_iovlen = 1;
+  mh.msg_control = ctl;
+  mh.msg_controllen = sizeof ctl;
+  struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+  cm->cmsg_level = SOL_SOCKET;
+  cm->cmsg_type = SCM_RIGHTS;
+  cm->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(cm), &m, sizeof m);
+  ssize_t w = sendmsg(c, &mh, MSG_NOSIGNAL);
+  close(m);
+  if (w != (ssize_t)sizeof h) {
+    say("display: the hello did not go out: %s", w < 0 ? strerror(errno) : "short");
+    return nullptr;
+  }
+  return a;
+}
+
+// The display's listening socket and the app's releases, one app at a time.
+static void display(int lfd) {
+  std::shared_ptr<App> cur;
+  for (;;) {
+    struct pollfd p[2] = {{lfd, POLLIN, 0}, {cur ? cur->fd : -1, POLLIN, 0}};
+    if (poll(p, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      say("display: poll: %s", strerror(errno));
+      return;
+    }
+    if (cur && p[1].revents) {
+      struct display_msg m;
+      ssize_t r = recv(cur->fd, &m, sizeof m, MSG_WAITALL);
+      if (r == (ssize_t)sizeof m) {
+        if (m.type == DISPLAY_RELEASE && m.slot < DISPLAY_SLOTS) {
+          std::lock_guard<std::mutex> g(app_lock);
+          cur->held[m.slot] = false;
+          unsigned long t = ++cur->taken;
+          if (t == 1 || t == 10 || t % 100 == 0) say("display: the app took frame %lu (%lu shown)", t, frames.load());
+        }
+      } else if (!(r < 0 && errno == EINTR)) {
+        std::lock_guard<std::mutex> g(app_lock);
+        say("display: the app went away (%lu frames sent, %lu taken)", cur->sent, cur->taken);
+        if (app == cur) app.reset();
+        cur.reset();
+      }
+    }
+    if (p[0].revents & POLLIN) {
+      int c = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+      if (c < 0) continue;
+      std::shared_ptr<App> a = new_app(c);
+      if (!a) {
+        close(c);
+        continue;
+      }
+      say("display: an app connected (%dx%d)%s", disp_w, disp_h, cur ? ", in place of the last one" : "");
+      std::lock_guard<std::mutex> g(app_lock);
+      app = cur = a;
+    }
+  }
 }
 
 // ---- connections ------------------------------------------------------------------
@@ -345,6 +499,7 @@ int main(int argc, char **argv) {
   }
   int lfd = atoi(argv[optind]), life = atoi(argv[optind + 1]);
   dir = argv[optind + 2];
+  disp_w = w, disp_h = h;
   int log = open((dir + "/render.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
   if (log >= 0) {
     dup2(log, 1);
@@ -361,6 +516,7 @@ int main(int argc, char **argv) {
     while (poll(&p, 1, -1) < 0 && errno == EINTR) {
     }
     say("the VM is gone; exiting after %lu frames", frames.load());
+    unlink((dir + "/" DISPLAY_SOCK).c_str());
     _exit(0);
   }).detach();
 
@@ -392,7 +548,21 @@ int main(int argc, char **argv) {
   }
   auto hw = (*renderer)->getHardwareStrings();
   say("renderer ready: %s / %s / %s", hw.vendor.c_str(), hw.renderer.c_str(), hw.version.c_str());
+  // The display's socket, for the app (a stale one from an earlier boot goes).
+  std::string dpath = dir + "/" DISPLAY_SOCK;
+  struct sockaddr_un da = {};
+  da.sun_family = AF_UNIX;
+  int dfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (dpath.size() < sizeof da.sun_path) memcpy(da.sun_path, dpath.c_str(), dpath.size() + 1);
+  unlink(dpath.c_str());
+  if (dfd < 0 || dpath.size() >= sizeof da.sun_path || bind(dfd, (struct sockaddr *)&da, sizeof da) < 0 ||
+      listen(dfd, 2) < 0) {
+    say("no display socket %s: %s", dpath.c_str(), strerror(errno));
+  } else {
+    std::thread(display, dfd).detach();
+  }
   std::thread(saver).detach();
+  std::thread(out).detach();
   (*renderer)->setPostCallback(on_post, nullptr, false, 0);
 
   for (;;) {

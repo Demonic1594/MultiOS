@@ -11,13 +11,17 @@ root instead of on the host.
   mkguest.py IMAGE STAGING                       # full tree
   mkguest.py IMAGE STAGING --only /system/bin/toybox --out MINI
       # MINI = just those programs, their interpreter and every library they
-      # need (DT_NEEDED closure), plus the files in MINIMAL_EXTRAS
+      # need (DT_NEEDED closure, searched as the guest's linker namespaces
+      # do), plus the files in MINIMAL_EXTRAS; files in MINIMAL_SLIM keep
+      # only what the minimal tree's programs read
 
 Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs),
 stand-ins for the boot daemons whose work is done here or by the runtime, or
-that need what apps can't have (ueventd, apexd, bpfloader: install_standins),
-the VM's kernel command line (.mos/proc/cmdline) and the VM's configuration
-(vm_config: fstab, properties, low memory killer parameters).
+that need what apps can't have (ueventd, apexd, bpfloader: install_standins;
+a minimal tree also gets MINIMAL_STANDINS for what it leaves out),
+the VM's kernel command line (.mos/proc/cmdline), the VM's configuration
+(vm_config: fstab, properties, low memory killer parameters) and, for guest
+processes run before a boot, the build properties (write_props).
 
 Stdlib only. Needs `debugfs` on PATH.
 """
@@ -45,6 +49,9 @@ HOST_ONLY = ("/proc", "/sys", "/dev")  # symlinks into these keep pointing at th
 MINIMAL_EXTRAS = (
     "/init.environ.rc", "/system/build.prop", "/system/etc/linker.config.pb",
     "/system/etc/public.libraries.txt", "/apex/apex-info-list.xml",
+    # linkerconfig's library lists (the LL-NDK, VNDK and sanitizer libraries):
+    # it stops without them once an APEX has programs of its own
+    "/system/etc/*.libraries.txt", "/apex/com.android.vndk.*/etc/*.libraries.*.txt",
     "/apex/*/apex_manifest.pb", "/apex/*/etc/linker.config.pb",
     "/*/etc/selinux/*_contexts",  # service, property, file contexts (servicemanager...)
     # init: its rc files, the property files it loads, what libprocessgroup reads
@@ -56,6 +63,13 @@ MINIMAL_EXTRAS = (
     "/*/etc/vintf/*.xml", "/*/etc/vintf/manifest/*.xml",  # the HALs a device has (lshal)
     "/.mos/boot-properties",  # the pipe server's (BOOT_PROPERTIES_FILE)
 )
+# Files that a minimal tree gets slimmed (zip archives: guest path -> the
+# entries kept, by prefix). The boot animation reads framework-res.apk's
+# manifest (the asset manager checks it is there) and its two logo images,
+# not its 36 MB resource table.
+MINIMAL_SLIM = {
+    "/system/framework/framework-res.apk": ("AndroidManifest.xml", "assets/images/"),
+}
 # Empty directories a minimal tree still needs.
 MINIMAL_DIRS = ("/linkerconfig", "/data/local/tmp", "/proc", "/sys", "/dev", "/sys/kernel/tracing/events")
 
@@ -357,11 +371,26 @@ def elf_deps(path):
     return interp, needed
 
 
-def lib_dirs(root, lib):
-    dirs = [f"/system/{lib}", f"/apex/com.android.runtime/{lib}/bionic", f"/apex/com.android.runtime/{lib}"]
+VENDOR_SIDE = ("/vendor/", "/odm/", "/apex/com.android.vndk.")
+
+
+def lib_dirs(root, lib, obj="/system/bin/sh"):
+    """Where the guest's dynamic linker finds a library NEEDED by the object
+    at guest path obj. An object in an APEX finds its APEX's own copy first
+    (each APEX is an isolated namespace). The vendor side (vendor and odm
+    programs and libraries, and the VNDK) has its own namespaces
+    (linkerconfig's [vendor] section): vendor directories first, then the
+    VNDK APEX, then the system's LL-NDK libraries; it never gets the
+    system's copy of a VNDK library."""
     apex = os.path.join(root, "apex")
-    if os.path.isdir(apex):
-        dirs += [f"/apex/{a}/{lib}" for a in sorted(os.listdir(apex))]
+    apexes = sorted(os.listdir(apex)) if os.path.isdir(apex) else []
+    own = [f"/apex/{obj.split('/')[2]}/{lib}"] if obj.startswith("/apex/") else []
+    bionic = [f"/apex/com.android.runtime/{lib}/bionic", f"/apex/com.android.runtime/{lib}"]
+    if obj.startswith(VENDOR_SIDE):
+        return (own + [f"/odm/{lib}", f"/vendor/{lib}", f"/vendor/{lib}/hw", f"/vendor/{lib}/egl"]
+                + [f"/apex/{a}/{lib}" for a in apexes if a.startswith("com.android.vndk.")]
+                + [f"/system/{lib}"] + bionic)
+    dirs = own + [f"/system/{lib}"] + bionic + [f"/apex/{a}/{lib}" for a in apexes]
     dirs += [f"/system_ext/{lib}", f"/product/{lib}", f"/vendor/{lib}"]
     return dirs
 
@@ -386,7 +415,7 @@ def closure(root, programs):
         if interp:
             todo.append(interp)
         for n in needed:
-            for d in lib_dirs(root, lib):
+            for d in lib_dirs(root, lib, real):
                 cand = f"{d}/{n}"
                 if os.path.lexists(os.path.join(root, cand.lstrip("/"))):
                     todo.append(cand)
@@ -420,6 +449,16 @@ def program_links(root, files):
             if real in files:
                 links |= chain
     return links
+
+
+def slim_zip(src, dst, keep):
+    """dst = the zip archive src with only the entries whose names start
+    with one of keep (each entry as it was stored)."""
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst + ".tmp", "w") as zo:
+        for info in zi.infolist():
+            if info.filename.startswith(keep):
+                zo.writestr(info, zi.read(info), compress_type=info.compress_type)
+    os.replace(dst + ".tmp", dst)
 
 
 def copy_subset(root, out, files, links):
@@ -473,15 +512,31 @@ exit 0
 }
 
 
-def install_standins(root):
-    for gpath, text in STANDINS.items():
+# Programs a minimal tree leaves out but init waits for: there, stand-ins
+# that report what init waits for. (The full tree runs the real ones.)
+MINIMAL_STANDINS = {
+    "/system/bin/odsign": """#!/system/bin/sh
+# MultiOS stand-in for odsign in a minimal tree, which has no keystore or
+# ART artifacts to sign: init's post-fs-data waits for odsign.key.done,
+# which odsign sets in any case once it is done with its key. Like odsign,
+# it then has init stop it (its service isn't oneshot).
+setprop odsign.key.done 1
+setprop odsign.verification.done 1
+setprop ctl.stop odsign
+exit 0
+""",
+}
+
+
+def install_standins(root, standins=STANDINS):
+    for gpath, text in standins.items():
         path = os.path.join(root, gpath.lstrip("/"))
         if os.path.lexists(path):
             os.unlink(path)
         with open(path, "w") as f:
             f.write(text)
         os.chmod(path, 0o755)
-    return sorted(STANDINS)
+    return sorted(standins)
 
 
 def write_cmdline(root):
@@ -598,6 +653,113 @@ def vm_config(root):
 SELINUXFS = "/sys/fs/selinux"
 
 
+# ---- properties before a boot -----------------------------------------------------
+# A guest process run outside a VM (the M1 and M2 tests, linkerconfig before
+# the first boot) has no init to serve properties. It still reads the build
+# properties, as programs on a device always can: the tree's /dev/__properties__
+# is a read-only property area with them, in bionic's single-file format (its
+# prop_area: a trie of name segments, each level a binary tree). A boot empties
+# /dev (runtime/owner.c) and the guest's init builds the real property area.
+# (Android 12's linkerconfig stops without ro.vndk.version once an APEX has
+# programs of its own.)
+PROP_FILES = (  # init's order; a later file overrides an earlier one
+    "/system/etc/prop.default", "/prop.default", "/system/build.prop", "/system_ext/etc/build.prop",
+    "/vendor/default.prop", "/vendor/build.prop", "/vendor_dlkm/etc/build.prop", "/odm/etc/build.prop",
+    "/product/etc/build.prop",
+)
+PROP_AREA_SIZE = 128 * 1024
+PROP_VALUE_MAX = 92
+
+
+def build_props(root):
+    props = {}
+    for g in PROP_FILES:
+        path = os.path.join(root, g.lstrip("/"))
+        if not os.path.isfile(path):
+            continue
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+    return props
+
+
+def prop_area(props):
+    """bionic's prop_area (libc/system_properties/prop_area.cpp) holding props,
+    built as bionic's own add() would. Values of PROP_VALUE_MAX bytes or more
+    (long ro. properties, which that format keeps apart) are left out."""
+    data = bytearray(PROP_AREA_SIZE - 128)  # after the 128-byte header
+    used = [20]  # the root: an empty prop_bt {namelen, prop, left, right, children, name}
+    NAMELEN, PROP, LEFT, RIGHT, CHILDREN = range(5)
+
+    def alloc(n):
+        off, used[0] = used[0], used[0] + ((n + 3) & ~3)
+        if used[0] > len(data):
+            raise SystemExit("property area full")
+        return off
+
+    def get(off, field):
+        return struct.unpack_from("<I", data, off + 4 * field)[0]
+
+    def put(off, field, v):
+        struct.pack_into("<I", data, off + 4 * field, v)
+
+    def new_bt(seg):
+        off = alloc(20 + len(seg) + 1)
+        put(off, NAMELEN, len(seg))
+        data[off + 20:off + 20 + len(seg)] = seg
+        return off
+
+    def cmp(a, b):  # bionic's cmp_prop_name: by length, then bytes
+        return (len(a) > len(b)) - (len(a) < len(b)) or (a > b) - (a < b)
+
+    for name, value in props.items():
+        key, val = name.encode(), value.encode()
+        segs = key.split(b".")
+        if len(val) >= PROP_VALUE_MAX or not all(segs):
+            continue
+        cur = 0
+        for seg in segs:  # find_property: down the levels
+            if not get(cur, CHILDREN):
+                put(cur, CHILDREN, new_bt(seg))
+            node = get(cur, CHILDREN)
+            while True:  # find_prop_bt: the level's binary tree
+                c = cmp(seg, bytes(data[node + 20:node + 20 + get(node, NAMELEN)]))
+                if c == 0:
+                    break
+                side = LEFT if c < 0 else RIGHT
+                if not get(node, side):
+                    put(node, side, new_bt(seg))
+                node = get(node, side)
+            cur = node
+        if get(cur, PROP):
+            continue
+        info = alloc(4 + PROP_VALUE_MAX + len(key) + 1)  # prop_info {serial, value, name}
+        struct.pack_into("<I", data, info, len(val) << 24)
+        data[info + 4:info + 4 + len(val)] = val
+        data[info + 4 + PROP_VALUE_MAX:info + 4 + PROP_VALUE_MAX + len(key)] = key
+        put(cur, PROP, info)
+    # header: bytes_used, serial, magic ("PROP"), version, reserved
+    return struct.pack("<4I", used[0], 0, 0x504F5250, 0xFC6ED0AB) + bytes(112) + bytes(data)
+
+
+def write_props(root, tree):
+    """tree's /dev/__properties__: root's build properties (see above)."""
+    path = os.path.join(tree, "dev", "__properties__")
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)  # left by a boot
+    elif os.path.lexists(path):
+        os.unlink(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    props = build_props(root)
+    with open(path, "wb") as f:
+        f.write(prop_area(props))
+    os.chmod(path, 0o444)
+    return len(props)
+
+
 def make_selinuxfs(root):
     """Write the guest's /sys/fs/selinux: SELinux present, permissive, allowing
     everything (the host app sandbox, not the guest's policy, is what isolates
@@ -682,6 +844,7 @@ def main():
     print("stand-ins:", ", ".join(install_standins(root)))
     print("kernel command line:", write_cmdline(root))
     print("VM configuration:", ", ".join(vm_config(root)))
+    print("build properties before a boot:", write_props(root, root))
 
     if a.only:
         if not a.out:
@@ -694,11 +857,16 @@ def main():
                 if os.path.isfile(hp):
                     files.add("/" + os.path.relpath(hp, root))
         copy_subset(root, out, files, links)
+        install_standins(out, {g: t for g, t in MINIMAL_STANDINS.items() if g not in files})
+        for g, keep in MINIMAL_SLIM.items():
+            if g in files:
+                slim_zip(os.path.join(root, g.lstrip("/")), os.path.join(out, g.lstrip("/")), keep)
         shutil.rmtree(os.path.join(out, SELINUXFS.lstrip("/")), ignore_errors=True)
         shutil.copytree(os.path.join(root, SELINUXFS.lstrip("/")), os.path.join(out, SELINUXFS.lstrip("/")))
         for d in MINIMAL_DIRS:
             os.makedirs(os.path.join(out, d.lstrip("/")), exist_ok=True)
         write_cmdline(out)
+        write_props(root, out)
         print(f"minimal tree: {len(files)} files, {len(links)} symlinks -> {out}")
 
 

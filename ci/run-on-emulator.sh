@@ -4,7 +4,10 @@
 # built from the same Android 12 image the emulator runs: first from
 # `adb shell` (SELinux domain shell), then from inside the test app (domain
 # untrusted_app), which runs M2b again with the VM's renderer (mos-render, on
-# the emulator's own GLES, as it runs on a phone's GPU).
+# the emulator's own GLES, as it runs on a phone's GPU) and shows the VM's
+# display in its window: a screenshot of it, while the guest's boot animation
+# plays, goes to build/emulator-app-window.png, and the last frame the window
+# drew to build/emulator-app-display.png.
 set -euo pipefail
 adb shell getprop ro.build.version.sdk
 adb push build/probe-android-x86_64 /data/local/tmp/probe
@@ -33,12 +36,18 @@ grep -q 'RESULT: PASS' build/emulator-m2b-output.txt
 pkg=io.github.demonic1594.multios.m1test
 adb install -r build/multios-test-x86_64.apk
 adb shell am start -W -n "$pkg/.Main"
-status=
-for _ in $(seq 1 150); do
+status= shot=
+for _ in $(seq 1 300); do
   status=$(adb shell run-as "$pkg" cat files/test-done 2>/dev/null | tr -d '\r') || true
   [ -n "$status" ] && break
+  if [ -z "$shot" ] && adb shell run-as "$pkg" cat files/work/guest/.mos/render.log 2>/dev/null |
+      grep -q 'display: the app took frame 10 '; then
+    sleep 3
+    adb exec-out screencap -p >build/emulator-app-window.png && shot=1
+  fi
   sleep 2
 done
+adb exec-out run-as "$pkg" cat files/display.png >build/emulator-app-display.png 2>/dev/null || true
 adb shell run-as "$pkg" cat files/test-out.txt 2>/dev/null | tr -d '\r' | tee build/emulator-app-output.txt || true
 if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ]; then
   echo "app test failed (exit status '${status:-none}'); logcat:"

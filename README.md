@@ -23,8 +23,9 @@ notes](docs/M3.md), [results](docs/results/M3.md)): the VM's renderer
 goldfish pipe, and on the full image SurfaceFlinger starts and the boot
 animation is rendered. Step 1 (the pipe) is done in CI and on the phone.
 Step 3 done: the renderer, built with the NDK, runs in the test app on the
-phone's GPU (Adreno 830) and the guest's GLES draws through it. Next: step
-4, the frames in an app window.
+phone's GPU (Adreno 830) and the guest's GLES draws through it. Step 4
+built: the test app's guest boots to SurfaceFlinger and the boot animation,
+which the app shows in its window (phone to confirm).
 
 ## Run the tests on your phone (no PC needed)
 
