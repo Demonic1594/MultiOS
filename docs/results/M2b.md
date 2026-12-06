@@ -83,7 +83,11 @@ or the kit.
   .../lib/arm64/libmos32.so[1]: syntax error: unexpected '84' (exit status 1)
 ```
 
-### CI (commit 8b4b725): all PASS
+Again with the 64-bit-only app (commit 47401e0): all 32 pass, boot to
+servicemanager 328 ms; M1 (23) and M2 (26, ping round trip 107.6 µs) pass
+too. The app no longer has the 32-bit section.
+
+### CI (commits 8b4b725, 47401e0): all PASS
 
 All jobs pass: x86_64 and ARM64 Linux, the Android 12 emulator from
 `adb shell` and inside the test app (32 checks each).
