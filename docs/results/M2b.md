@@ -91,7 +91,71 @@ rc file sets), `lmkd`, `hwservicemanager` and `qemu-props`. Then `vold`
 aborted, and init waited for `vdc checkpoint markBootAttempt`. That is
 phase 2 (docs/M2b.md, "Next").
 
-## CI
+## CI (commit 1f5e832): all 27 checks PASS everywhere
 
-Pending: the first run with M2b (x86_64 and ARM64 Linux, the Android 12
-emulator from `adb shell` and inside the test app).
+| Where | Result | Boot to servicemanager running |
+|---|---|---|
+| x86_64 Linux (`ubuntu-24.04`) | all PASS | 250 / 260 ms (push / PR run) |
+| ARM64 Linux (`ubuntu-24.04-arm`), real arm64 Android 12 binaries | all PASS | 260 / 260 ms |
+| Android 12 emulator (API 31 x86_64), `adb shell` (`u:r:shell:s0`) | all PASS | 270 / 270 ms |
+| The same emulator, inside the test app (`u:r:untrusted_app`) | all PASS | not measured (below) |
+
+M1 (23) and M2 (26) pass in the same runs. M2's ping round trips: 54.6 /
+77.1 µs (ARM64), 67.0 / 79.9 µs (x86_64), 120.4–166.4 µs (emulator).
+
+- From `adb shell`, the tests now run in `/data/local/tests`. Android's
+  policy lets the shell domain create socket files there
+  (`shell_test_data_file`), but not in `/data/local/tmp`, and init
+  creates its sockets during the boot.
+- Inside the app, the boot passed, but the test's timer read `/proc/uptime`,
+  which an app may not read ("Permission denied"), so it printed 0 ms. The
+  test now falls back to `date +%s%N` (Android's toybox supports `%N`).
+
+Inside the test app on the emulator, the domain MultiOS itself will run in:
+
+```
+== Host ==
+  x86_64, kernel 5.10.136-android12-9-00005-gf9a66cbe7091-ab9177899
+  Android SDK 31, model Android SDK built for x86_64
+  SELinux context u:r:untrusted_app:s0:c105,c256,c512,c768
+  guest root /data/data/io.github.demonic1594.multios.m1test/files/work/guest
+== Setup ==
+  [PASS] guest linker config present
+  [PASS] guest init present
+  [PASS] the VM's kernel command line
+== What init needs from the kernel ==
+  [PASS] root starts with every capability: eff 0x1ffffffffff prm 0x1ffffffffff inh 0, bounding set: cap 40 1, cap 41 -1/Invalid argument
+  [PASS] a service's capabilities, as init sets them (keep-caps, capset, bounding set, ambient): securebits 0, setresgid 0 setresuid 0: eff 0 prm 0x1ffffffffff; capset 0, bounding drop 0, capset 0, drop without SETPCAP -1/Operation not permitted, ambient raise 0
+  [PASS] after exec, a non-root service has its ambient capabilities: uid 1000, eff 0x400 prm 0x400 inh 0x400
+  [PASS] root becoming a user loses its capabilities: setuid 0: eff 0 prm 0
+  [PASS] root's files are root's, and chown changes the owner the guest sees: created: 0:0; chown 1000:1001 0: stat 1000:1001, fstat 1000:1001
+  [PASS] a user's files are its own, and it may not give them away: open 1, owner 1000:1000; chown to 2000 -1/Operation not permitted; chgrp to 1004 (a group of ours) 0: 1000:1004
+  [PASS] sigprocmask blocks signals (but never SIGSYS): SIGUSR1 blocked 1, pending 1; SIGSYS blocked 0
+  [PASS] unix sockets: the guest's path, the peer's guest uid and context: bind 0, getsockname "/data/local/tmp/mos-sock"; peer: SO_PEERCRED 0 uid 1000 gid 1000, SO_PEERSEC 0 "u:r:kernel:s0"
+  [PASS] mounts and mount namespaces succeed (one tree): mount 0, unshare(CLONE_NEWNS) 0, mount on a missing dir -1/No such file or directory
+  [PASS] kernel tunables are the VM's (write, read back): kptr_restrict: open 1/1, reads back "2"
+  [PASS] files have SELinux labels: getxattr 26 "u:object_r:system_file:s0", setxattr 0
+== The guest's init ==
+  [PASS] init started servicemanager (init.svc.servicemanager)
+  [PASS] init's second stage ran (its log, the VM's /dev/kmsg)
+  [PASS] init created its property service socket
+  [PASS] properties init loaded from the guest's build.prop (ro.build.version.sdk)
+  [PASS] the boot configuration is the VM's (ro.boot.hardware)
+  [PASS] ueventd's stand-in reported coldboot done (ro.cold_boot_done)
+  [PASS] setprop through init's property service, getprop
+  [PASS] the property area is root's, as bionic requires (property_info)
+  [PASS] init's socket, with the owner and mode it set
+  [PASS] servicemanager, started by init, answers a process that joined the VM
+  [PASS] a process that joins the VM is root in the guest
+== Power off ==
+  [PASS] stopping mos-run stops every process of the VM
+  [PASS] nothing to join afterwards
+
+RESULT: PASS - the guest's init boots and starts servicemanager
+```
+
+(The `/proc/uptime` errors and the "0 ms" line are left out above.)
+
+## On the phone
+
+Not run yet: the kit and the app from CI run the M2b test after M1 and M2.

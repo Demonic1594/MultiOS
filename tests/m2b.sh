@@ -47,9 +47,16 @@ vm_procs() {
     tr '\0' ' ' <"$f" 2>/dev/null | grep -qF -- "-r $G " && echo "${f#/proc/}"
   done | sed 's|/cmdline||'
 }
-now_ms() {  # from /proc/uptime ("12345.67 ...")
-  read -r up _ </proc/uptime
-  echo $((${up%.*} * 1000 + $(echo "${up#*.}" | sed 's/^0*//;s/^$/0/') * 10))
+now_ms() {  # from /proc/uptime ("12345.67 ..."); apps may not read it
+  if [ -r /proc/uptime ] && read -r up _ 2>/dev/null </proc/uptime; then
+    echo $((${up%.*} * 1000 + $(echo "${up#*.}" | sed 's/^0*//;s/^$/0/') * 10))
+    return
+  fi
+  t=$(date +%s%N 2>/dev/null)
+  case $t in *[!0-9]* | '') t=$(date +%s)000000000 ;; esac  # no %N: whole seconds
+  t=${t%??????}             # milliseconds since 1970
+  t=${t#"${t%?????????}"}   # the last 9 digits: mksh's arithmetic is 32-bit
+  echo "$t" | sed 's/^0*//;s/^$/0/'
 }
 
 echo "== Host =="
