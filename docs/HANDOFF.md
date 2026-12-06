@@ -20,9 +20,11 @@ Full design: `docs/DESIGN.md`.
     `untrusted_app_27` (a real app context). All redirection checks PASS,
     including raw syscalls that bypass libc. Our filter stacked on Android's app
     filter (Seccomp_filters 1 -> 2). Cost: +931 ns per intercepted call.
-- **M1 (userland loader): DONE in CI and on the phone** (SCG32, all 23
-  checks, from Termux, so `untrusted_app_27`), and inside an app targeting
-  SDK 37 (`untrusted_app`) on the CI emulator; `docs/results/M1.md`. `mos-run -r ROOT
+- **M1 (userland loader): DONE.** All 23 checks pass in CI and on the
+  phone (SCG32): from Termux (`untrusted_app_27`) and, the result that
+  matters, inside the M1 test app targeting SDK 37 (`untrusted_app`: may map
+  its files executable, may not `execve` them), also on the CI emulator;
+  `docs/results/M1.md`. `mos-run -r ROOT
   /system/bin/toybox ls /system` runs the real Android 12 toybox from a guest
   tree: our ELF loader maps the program + the guest's own linker64 (no execve),
   the guest linker loads guest libs through the interceptor. Chroot-like path
@@ -57,14 +59,11 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. Phone run of the M1 test app (`m1-app-android-arm64`, README), which
-   runs the test in the strict `untrusted_app` domain: an app targeting SDK
-   37 may map its files executable but not `execve` them. The app is in
-   `app/`, built by `ci/apk.sh` (no Gradle); the CI emulator job runs it
-   too. Notes: `docs/M1.md` "Running inside an app".
-2. M2: guest init + property area (bionic wants root-owned property files ->
+1. M2: guest init + property area (bionic wants root-owned property files ->
    needs the uid view/metadata table) + binder emulation. Guest fork and
    in-process exec already work (runtime/exec.c), which init needs.
+   The M1 test app (`app/`, built by `ci/apk.sh`, no Gradle) is the
+   template for running later milestone tests inside an app.
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home
 screen; M5 the P0 identity features.
 

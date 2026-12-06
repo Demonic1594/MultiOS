@@ -5,9 +5,9 @@ guest Android 12 with its own per-VM device identity, location and network,
 for testing apps (including risky ones) in isolation.
 
 Design: [docs/DESIGN.md](docs/DESIGN.md). Status: **M0 done** ([phone results](docs/results/M0.md));
-**M1 done** in CI and on the phone ([notes](docs/M1.md), [results](docs/results/M1.md)): real
-Android 12 programs run from a guest tree through our own loader. Next check: the
-same test from inside an app (below).
+**M1 done** ([notes](docs/M1.md), [results](docs/results/M1.md)): real Android 12 programs
+run from a guest tree through our own loader, in CI and on the phone, including
+inside an ordinary app targeting SDK 37. Next: M2 (guest init, properties, binder).
 
 ## M1: run real Android 12 programs on your phone (no PC needed)
 
