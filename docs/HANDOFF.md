@@ -148,7 +148,10 @@ Full design: `docs/DESIGN.md`.
   cleared and read back): 40 checks with a renderer. Fixed on the way: the
   renderer crashed freeing the first color buffer (a copy relocation of
   `FrameBuffer::s_theFrameBuffer`); it now frees them through the library's
-  `refcount` pipe service.
+  `refcount` pipe service. The patch also gives the EGL translator's
+  pbuffers a 1x1 host pbuffer when the host EGL has no
+  `EGL_KHR_surfaceless_context` (the Android emulator's), where the renderer
+  otherwise stops at start-up.
 - **PR #1** (`claude/probe-and-ci` -> `main`, draft): probe, design doc, CI, M0
   results. Not merged (left to the owner).
 - **PR #2** (`ccr-b1985c4b-nhun1l` -> `claude/probe-and-ci`, draft, stacked

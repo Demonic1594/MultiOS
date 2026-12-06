@@ -99,6 +99,45 @@ index 2d195f5..464c365 100644
  else()
      target_link_libraries(EGL_translator_static PUBLIC "-ldl -lpthread")
  endif()
+diff --git a/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp b/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
+index 2fca845..4c015f4 100644
+--- a/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
++++ b/gfxstream/host/gl/glestranslator/EGL/EglOsApi_egl.cpp
+@@ -328,6 +328,7 @@ private:
+     EGLDisplay mDisplay = EGL_NO_DISPLAY;
+     EglOsEglDispatcher mDispatcher;
+     bool mHeadless = false;
++    bool mSurfaceless = true;  // EGL_KHR_surfaceless_context
+     std::string mClientExts;
+     std::string mVendor;
+     GlesVersion mGlesVersion;
+@@ -393,6 +394,7 @@ EglOsEglDisplay::EglOsEglDisplay(bool nullEgl) {
+     if (clientExts) {
+         mClientExts = clientExts;
+     }
++    mSurfaceless = clientExts && emugl::hasExtension(clientExts, "EGL_KHR_surfaceless_context");
+ 
+     if (vendor) {
+         mVendor = vendor;
+@@ -678,6 +680,18 @@ Surface* EglOsEglDisplay::createPbufferSurface(const PixelFormat* pixelFormat,
+     //     return nullptr;
+     // }
+     // return new EglOsEglSurface(EglOS::Surface::PBUFFER, surface);
++    if (!mSurfaceless) {
++        // MultiOS: an EGL without EGL_KHR_surfaceless_context (the Android
++        // emulator's, some phones') makes no context current without a
++        // surface. The translator draws into its own framebuffers, so a
++        // 1x1 pbuffer of the same config is all makeCurrent needs.
++        const EglOsEglPixelFormat* format = (const EglOsEglPixelFormat*)pixelFormat;
++        const EGLint attrib[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
++        EGLSurface surface = mDispatcher.eglCreatePbufferSurface(mDisplay, format->mConfigId, attrib);
++        if (surface != EGL_NO_SURFACE) {
++            return new EglOsEglSurface(EglOS::Surface::PBUFFER, surface);
++        }
++    }
+     return new EglOsEglSurface(EglOS::Surface::PBUFFER, 0);
+ }
+ 
 diff --git a/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt b/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt
 index b77678e..0e5524a 100644
 --- a/gfxstream/host/gl/glestranslator/GLcommon/CMakeLists.txt
