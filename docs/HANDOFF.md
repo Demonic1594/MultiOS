@@ -138,7 +138,9 @@ Full design: `docs/DESIGN.md`.
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
   renderer: EGL 1.4, 4 configs). CI job `renderer-x86_64` builds gfxstream
   (cached) and runs m2b with the renderer.
-- **M3 step 3 (the renderer on the phone): BUILT, phone to confirm**
+- **M3 step 3 (the renderer on the phone): DONE**: on SCG32 the test app's
+  second M2b run passes all 40 checks with gfxstream on the Adreno 830
+  (`docs/results/M3.md`); CI's emulator runs it on SwiftShader.
   (`docs/M3.md`): `render/build.sh android-arm64|android-x86_64` builds
   gfxstream with the NDK (its CMake + `render/gfxstream-android.patch`) and
   links `mos-render` with it into one program
@@ -180,11 +182,8 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M3 step 3 (`docs/M3.md`): confirm the renderer on the phone (the test
-   app's second M2b run; the renderer's GL strings should name the phone's
-   GPU). Then step 4: frames into a SurfaceView (the renderer hands
-   `AHardwareBuffer`s to the app, or moves into its process), and
-   `/dev/input` for system_server.
+1. M3 step 4 (`docs/M3.md`): the frames in an app window (the boot
+   animation on the phone), then `/dev/input` for system_server.
 2. pid 1 for init and a VM view of cgroup files: init stops and restarts
    services by killing their cgroup, which doesn't exist in the VM, so
    `onrestart restart zygote` leaves zygote "stopping". Gaps list:

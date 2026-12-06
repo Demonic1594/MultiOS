@@ -22,8 +22,9 @@ notes](docs/M3.md), [results](docs/results/M3.md)): the VM's renderer
 (`mos-render`, gfxstream's host renderer) answers the guest's GL through the
 goldfish pipe, and on the full image SurfaceFlinger starts and the boot
 animation is rendered. Step 1 (the pipe) is done in CI and on the phone.
-Step 3, the renderer on the phone: built with the NDK (one program in the
-test app, on the phone's GPU), to be confirmed on the phone.
+Step 3 done: the renderer, built with the NDK, runs in the test app on the
+phone's GPU (Adreno 830) and the guest's GLES draws through it. Next: step
+4, the frames in an app window.
 
 ## Run the tests on your phone (no PC needed)
 
