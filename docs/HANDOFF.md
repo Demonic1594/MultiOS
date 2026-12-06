@@ -57,9 +57,10 @@ Full design: `docs/DESIGN.md`.
     register itself.
   - Gaps that matter next: no `BINDER_TYPE_PTR`/`FDA` (HIDL, needed for
     HALs in M3), no `BR_TRANSACTION_SEC_CTX`.
-- **M2b phase 1 (the guest's own init): DONE**, all 27 checks pass in CI
+- **M2b phase 1 (the guest's own init): DONE.** All 27 checks pass on the
+  phone (SCG32, SDK 37) inside the test app (`untrusted_app`), and in CI
   (x86_64 and ARM64 Linux, the emulator from `adb shell` and inside the
-  test app in `untrusted_app`); not yet run on the phone.
+  test app).
   Android 12's real init (`second_stage`) boots as the VM's first process,
   builds the property area, serves properties and starts its core services,
   `servicemanager` among them; processes that join the VM see its

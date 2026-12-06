@@ -13,7 +13,8 @@ emulated `/dev/binder` with the guest's own `servicemanager`, in CI and on the
 phone inside an ordinary app targeting SDK 37. **M2b phase 1 done**
 ([notes](docs/M2b.md), [results](docs/results/M2b.md)): Android 12's own
 `init` boots as the VM's first process, serves properties and starts
-`servicemanager`; other processes join the running VM like `adb shell`.
+`servicemanager`; other processes join the running VM like `adb shell`. In CI
+and on the phone inside an ordinary app targeting SDK 37.
 Next: M2b phase 2 (logd, vold, pid 1, on towards `zygote`).
 
 ## Run the tests on your phone (no PC needed)
