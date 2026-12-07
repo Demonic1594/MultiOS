@@ -789,7 +789,8 @@ static void flatten_apexes(const char *root, const char *work) {
 static int components(const char *p, char **out, int max, char *store) {
   int n = 0;
   strcpy(store, p);
-  for (char *s = strtok(store, "/"); s; s = strtok(0, "/")) {
+  char *save;
+  for (char *s = strtok_r(store, "/", &save); s; s = strtok_r(0, "/", &save)) {
     if (!strcmp(s, ".")) continue;
     if (!strcmp(s, "..")) {
       if (n) n--;
