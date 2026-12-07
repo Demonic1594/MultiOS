@@ -64,6 +64,7 @@ int rt_cred_fsgid(void);
 int rt_cred_in_group(unsigned gid);
 int rt_cred_capable(int cap);  // in the effective set
 void rt_cred_exec(void);       // exec: the capabilities a new program gets
+void rt_cred_status(int u[4], int g[4], const unsigned **grp, int *ngrp, uint64_t cap[5]);
 
 // ---- VM state and file ownership (owner.c) ------------------------------------------
 // State every process of a VM shares, mapped from the guest tree before the

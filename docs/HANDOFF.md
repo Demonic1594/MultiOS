@@ -149,9 +149,18 @@ Full design: `docs/DESIGN.md`.
   `/sys/fs/bpf`; programs kept, never run. On the full image Google's
   bpfloader loads everything and netd passes its maps, then stops at the
   cgroup v2 root: libprocessgroup sets cgroups up only when `getpid() ==
-  1`, so init must be the VM's pid 1 (Next 2). mkguest still installs the
-  bpfloader stand-in (the minimal tree has no netd); the full tree can take
-  the real one.
+  1`. Then BUILT (development machine; phone pending): init as the VM's
+  pid 1 ("pid 1 lite": only init's pid is virtual; `docs/M4.md`, "init as
+  the VM's pid 1"), the VM's cgroups (`cgroup.procs` lists live members,
+  `rmdir` as the kernel's), and what the framework needed next (`docs/M4.md`,
+  "What the framework needed next": PF_KEY for netd, the alarm clocks'
+  timerfds, `setpriority` under RLIMIT_NICE, `/proc/<pid>/status` with the
+  guest's ids) and the image's own kernel identity (`mkguest --kernel`:
+  uname, `/proc/version`, `/proc/config.gz`). The full image now boots to
+  `sys.boot_completed=1` with no warning dialog; the screen is Settings'
+  `FallbackHome` (user 0 not unlocked yet). mkguest still installs the
+  bpfloader stand-in in the minimal tree (it has no netd); the full tree
+  can take the real one.
 - **M4 step 1 (input): DONE** (CI's emulator, run 47668704695; the phone: 40
   touches read by the guest during the hold) (`docs/M4.md`,
   `docs/results/M4.md`): the runtime makes `/dev/input` at boot (EventHub
@@ -225,20 +234,18 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M4 (`docs/M4.md`): system_server and the launcher, to a home screen in
-   the app's window. Step 1 (input) is done. Step 2, netd: the phone's
-   answers to `mos-bindertest net` (2a); bpf maps (2b) built, next init as
-   pid 1 (Next 2) for netd's cgroup; netlink and NFLOG (2c), iptables,
-   marks and /proc/sys/net (2d) (docs/M4.md). Then the rest of the boot, and the full framework in the test
-   app (options A to C in docs/M4.md). A zero-copy display path (B or C in
-   `docs/M3.md`, "Step 4: Choices") when frame cost matters.
-2. pid 1 for init and a VM view of cgroup files: init stops and restarts
-   services by killing their cgroup, which doesn't exist in the VM, so
-   `onrestart restart zygote` leaves zygote "stopping"; and
-   libprocessgroup's `CgroupSetup` runs only when `getpid() == 1`, so
-   init never writes `/dev/cgroup_info/cgroup.rc` and netd can't find the
-   cgroup v2 root (M4 step 2b). `/sys/fs/cgroup` is already the guest's.
-   Gaps list: `docs/M2b.md`.
+1. M4 (`docs/M4.md`): the launcher, to a home screen in the app's window.
+   Steps 1 (input) and most of 2 are done: the full image boots to
+   `sys.boot_completed` on the development machine. Next: why user 0 stays
+   locked (FallbackHome: vold's and StorageManager's user unlock), the
+   launcher; the RIL's log spam (`Can't connect to port`, which makes logd
+   drop lines); netlink and NFLOG (2c), iptables, marks and /proc/sys/net
+   (2d). Then the full framework in the test app (options A to C in
+   docs/M4.md). A zero-copy display path (B or C in `docs/M3.md`, "Step 4:
+   Choices") when frame cost matters.
+2. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
+   groups still show real pids; the phone's answer to `mos-run -N` (a pid
+   namespace) may change the choice. Gaps list: `docs/M2b.md`.
 The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
 milestone's test script from inside an app; add new ones to its asset list.
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home

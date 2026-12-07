@@ -5,7 +5,8 @@
 # hwservicemanager and lshal for HIDL, and qemu-props and the emulator's EGL
 # for the goldfish pipe; M3: SurfaceFlinger, the boot animation and the
 # emulator's composer and gralloc, with the HAL libraries they load), their
-# libraries, the guest's dynamic linker and its selinuxfs view.
+# libraries, the guest's dynamic linker and its selinuxfs view; M4: the
+# image's own kernel identity (version, configuration) for the VM.
 # Output: build/guest-<arch>.tar.gz (symlinks preserved).
 #
 #   ci/guest.sh x86_64|arm64 [WORKDIR]
@@ -25,8 +26,9 @@ if [ ! -f "$work/$zip" ]; then
   mv "$work/$zip.part" "$work/$zip"
 fi
 img_dir=$(unzip -Z1 "$work/$zip" | grep '/system.img$')
-unzip -o -q "$work/$zip" "$img_dir" -d "$work"
-python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" \
+kernel=$(unzip -Z1 "$work/$zip" | grep '/kernel-ranchu$')
+unzip -o -q "$work/$zip" "$img_dir" "$kernel" -d "$work"
+python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" --kernel "$work/$kernel" \
   --only /system/bin/toybox /system/bin/sh /system/bin/getprop \
          /apex/com.android.runtime/bin/linkerconfig \
          /system/bin/servicemanager /system/bin/service /system/lib64/libbinder_ndk.so \
@@ -44,6 +46,6 @@ python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" \
          /vendor/lib64/hw/hwcomposer.ranchu.so \
          /vendor/lib64/hw/android.hardware.graphics.mapper@3.0-impl-ranchu.so \
   --out "$work/mini"
-rm -f "$work/$img_dir"
+rm -f "$work/$img_dir" "$work/$kernel"
 tar -C "$work/mini" -czf "build/guest-$arch.tar.gz" .
 ls -la "build/guest-$arch.tar.gz"

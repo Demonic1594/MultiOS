@@ -182,6 +182,22 @@ check "init's services each have a cgroup (cgroup v2: /sys/fs/cgroup/uid_N/pid_N
 smpid=$(vm /system/bin/getprop init.svc_debug_pid.servicemanager)
 same "a running service's cgroup lists it, as libprocessgroup reads its members (servicemanager)" \
   "$(vm /system/bin/cat "/sys/fs/cgroup/uid_1000/pid_$smpid/cgroup.procs" 2>&1)" "$smpid"
+# ActivityManager takes a process for dead unless /proc/<pid>/status shows its
+# uid (and then no app gets system_server's settings provider).
+same "/proc/<pid>/status shows a service's guest ids, as ActivityManager checks them (servicemanager: system)" \
+  "$(vm /system/bin/toybox grep -E '^(Uid|Gid):' "/proc/$smpid/status" 2>&1 | tr '\t\n' '  ')" \
+  "Uid: 1000 1000 1000 1000 Gid: 1000 1000 1000 1000 "
+same "and init's shows it as pid 1 with no parent (/proc/1/status)" \
+  "$(vm /system/bin/toybox grep -E '^(Pid|PPid):' /proc/1/status 2>&1 | tr '\t\n' '  ')" "Pid: 1 PPid: 0 "
+# The VM's kernel is the image's own (mkguest --kernel), which the framework
+# checks against its compatibility matrix, not the host's.
+krel=$(head -1 "$G/.mos/proc/uname" 2>/dev/null)
+same "the VM's kernel is the image's own: uname, /proc/version, kernel.osrelease ($krel)" \
+  "$(vm /system/bin/sh -c 'uname -r; cut -d" " -f3 /proc/version; cat /proc/sys/kernel/osrelease' 2>&1 | tr '\n' ' ')" \
+  "$krel $krel $krel "
+check "and its configuration (/proc/config.gz)" \
+  "$(vm /system/bin/sh -c 'zcat /proc/config.gz | grep -E "^CONFIG_(ANDROID_BINDER_IPC|IKCONFIG_PROC)=" | sort' 2>&1 | tr '\n' ' ')" \
+  -F "CONFIG_ANDROID_BINDER_IPC=y CONFIG_IKCONFIG_PROC=y "
 log=$(cat "$G/.mos/kmsg" 2>&1)
 gone=$(printf '%s\n' "$log" | sed -n "s/.*Service 'apexd-bootstrap' (pid \([0-9]*\)) exited.*/\1/p" | head -1)
 if [ -n "$gone" ] && [ ! -e "$G/sys/fs/cgroup/uid_0/pid_$gone" ] &&

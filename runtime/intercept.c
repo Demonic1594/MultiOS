@@ -112,6 +112,8 @@ static const int trapped[] = {
 #ifdef __NR_pidfd_open
   __NR_pidfd_open,
 #endif
+  // the VM's kernel (uname_call)
+  __NR_uname,
 #ifdef __x86_64__
   __NR_open, __NR_creat, __NR_stat, __NR_lstat, __NR_access, __NR_readlink,
   __NR_mkdir, __NR_rmdir, __NR_unlink, __NR_rename, __NR_link, __NR_symlink,
@@ -152,6 +154,15 @@ static const struct { const char *path, *vm; } vm_files[] = {
   {"/proc/bootconfig", "/.mos/proc/bootconfig"},
   {"/proc/device-tree", "/.mos/proc/device-tree"},
   {"/sys/firmware/devicetree/base", "/.mos/proc/device-tree"},
+};
+// The VM's kernel identity (mkguest --kernel): the image's own kernel, which
+// the framework checks against its compatibility matrix, not the host's; the
+// host's where the tree has none. uname answers the same (uname_call).
+static const struct { const char *path, *vm; } vm_kernel_files[] = {
+  {"/proc/version", "/.mos/proc/version"},
+  {"/proc/config.gz", "/.mos/proc/config.gz"},
+  {"/proc/sys/kernel/osrelease", "/.mos/proc/sys/kernel/osrelease"},
+  {"/proc/sys/kernel/version", "/.mos/proc/sys/kernel/version"},
 };
 // The binder devices, opened through the binder emulation (binder.c). Other
 // calls on these paths (stat, access) see /dev/null, a character device.
@@ -383,6 +394,14 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
       rest = p + slen(vm_files[i].path);
       goto guest;
     }
+  for (size_t i = 0; i < sizeof vm_kernel_files / sizeof *vm_kernel_files; i++) {
+    if (!seq(p, vm_kernel_files[i].path)) continue;
+    size_t a = slen(vm_kernel_files[i].vm);
+    if (G.root_len + a + 1 > cap) return NULL;
+    mcopy(buf, G.root, G.root_len);
+    mcopy(buf + G.root_len, vm_kernel_files[i].vm, a + 1);
+    return rt_syscall(__NR_faccessat, AT_FDCWD, (long)buf, F_OK, 0, 0, 0) == 0 ? buf : p;
+  }
   if (has_prefix(p, "/dev")) {
     for (size_t i = 0; i < sizeof host_dev / sizeof *host_dev; i++)
       if (has_prefix(p, host_dev[i])) return p;
@@ -563,6 +582,148 @@ RT_NOSSP static long self_stat_open(const char *path, long flags) {
   }
   long cloexec = (flags & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0;
   long fd = rt_syscall(__NR_memfd_create, (long)"stat", cloexec, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  rt_syscall(__NR_write, fd, (long)out, o, 0, 0, 0);
+  rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+  return fd;
+}
+
+#define MAX_STATUS_GROUPS 64  // cred.c's MAX_GROUPS
+// /proc/<pid>/status (also self, thread-self and <pid>/task/<tid>): the
+// guest's credentials, not the host app's. ActivityManager takes a content
+// provider's process for dead unless that file's Uid is the process's uid
+// (ContentProviderHelper.isProcessAliveLocked, through Process.getUidForPid),
+// and then no app gets the settings provider of system_server. In our own
+// process: the ids, groups and capabilities of cred.c. In another: its euid
+// and egid as the VM publishes them (owner.c, as for SO_PEERCRED) for all four
+// ids, no groups, and the kernel's capabilities. Pid, Tgid, PPid and the NS
+// lines: the VM's pid 1. Other lines are the kernel's. -ENOSYS: not this file.
+RT_NOSSP static int put_dec(char *o, unsigned long v) {
+  char d[24];
+  int k = 0, n = 0;
+  do d[k++] = (char)('0' + v % 10); while ((v /= 10) && k < (int)sizeof d);
+  while (k) o[n++] = d[--k];
+  return n;
+}
+RT_NOSSP static int line_is(const char *l, long len, const char *key) {
+  long k = (long)slen(key);  // "<key>:\t"
+  return len > k + 1 && mequal(l, key, (size_t)k) && l[k] == ':' && l[k + 1] == '\t';
+}
+RT_NOSSP static long status_open(const char *path, long flags, char *b) {
+  if (!path || path[0] != '/' || (flags & O_ACCMODE) != O_RDONLY) return -ENOSYS;
+  path = strip_lead(path);
+  if (!mequal(path, "/proc/", 6)) return -ENOSYS;
+  const char *p = path + 6, *hp = path;
+  long me = rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0), pid = 0, tid = 0;
+  if (mequal(p, "self/", 5)) {
+    pid = me, p += 5;
+  } else if (mequal(p, "thread-self/", 12)) {
+    pid = me, p += 12;
+  } else {
+    if (*p < '0' || *p > '9') return -ENOSYS;
+    while (*p >= '0' && *p <= '9' && pid < 1L << 30) pid = pid * 10 + (*p++ - '0');
+    if (*p++ != '/') return -ENOSYS;
+    pid = rt_host_pid(pid);
+    hp = 0;
+  }
+  if (mequal(p, "task/", 5)) {
+    p += 5;
+    if (*p < '0' || *p > '9') return -ENOSYS;
+    while (*p >= '0' && *p <= '9' && tid < 1L << 30) tid = tid * 10 + (*p++ - '0');
+    if (*p++ != '/') return -ENOSYS;
+    tid = rt_host_pid(tid);
+    hp = 0;
+  }
+  if (!seq(p, "status")) return -ENOSYS;
+  if (!hp) {  // the host's name: /proc/<pid>[/task/<tid>]/status
+    long o = 6;
+    mcopy(b, "/proc/", 6);
+    o += put_dec(b + o, (unsigned long)pid);
+    if (tid) {
+      mcopy(b + o, "/task/", 6);
+      o += 6;
+      o += put_dec(b + o, (unsigned long)tid);
+    }
+    mcopy(b + o, "/status", 8);
+    hp = b;
+  }
+  char in[2560], out[3584];
+  long hfd = rt_syscall(__NR_openat, AT_FDCWD, (long)hp, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (hfd < 0) return hfd;
+  long n = rt_syscall(__NR_read, hfd, (long)in, sizeof in, 0, 0, 0);
+  rt_syscall(__NR_close, hfd, 0, 0, 0, 0, 0);
+  if (n < 0) return n;
+  int self = pid == me, u[4], g[4], ng = 0;
+  const unsigned *grp = 0;
+  uint64_t cap[5] = {0};
+  if (self) {
+    rt_cred_status(u, g, &grp, &ng, cap);
+  } else {
+    unsigned eu, eg;
+    rt_vm_peer_cred(pid, &eu, &eg);
+    for (int k = 0; k < 4; k++) u[k] = (int)eu, g[k] = (int)eg;
+  }
+  long init = rt_vm_init_pid(), o = 0;
+  static const char *const caps[5] = {"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"};
+  static const char *const pids[] = {"Pid", "Tgid", "PPid", "NStgid", "NSpid", "NSpgid", "NSsid"};
+  for (long i = 0; i < n;) {
+    long e = i;
+    while (e < n && in[e] != '\n') e++;
+    const char *l = in + i;
+    long len = e - i;
+    if (o + len + 16 * 12 + MAX_STATUS_GROUPS * 12 > (long)sizeof out) break;
+    int done = 0;
+    if (line_is(l, len, "Uid") || line_is(l, len, "Gid")) {
+      const int *v = l[0] == 'U' ? u : g;
+      mcopy(out + o, l, 4);
+      o += 4;
+      for (int k = 0; k < 4; k++) {
+        out[o++] = '\t';
+        o += put_dec(out + o, (unsigned)v[k]);
+      }
+      done = 1;
+    } else if (line_is(l, len, "Groups")) {
+      mcopy(out + o, "Groups:\t", 8);
+      o += 8;
+      for (int k = 0; k < ng && k < MAX_STATUS_GROUPS; k++) {
+        if (k) out[o++] = ' ';
+        o += put_dec(out + o, grp[k]);
+      }
+      out[o++] = ' ';
+      done = 1;
+    }
+    for (int c = 0; self && !done && c < 5; c++) {
+      if (!line_is(l, len, caps[c])) continue;
+      mcopy(out + o, l, 8);  // "CapXxx:\t"
+      o += 8;
+      for (int k = 0; k < 16; k++) out[o++] = "0123456789abcdef"[(cap[c] >> (60 - 4 * k)) & 15];
+      done = 1;
+    }
+    for (size_t c = 0; init && !done && c < sizeof pids / sizeof *pids; c++) {
+      long k = (long)slen(pids[c]);
+      if (!line_is(l, len, pids[c])) continue;
+      mcopy(out + o, l, (size_t)k + 1);
+      o += k + 1;
+      for (long j = k + 1; j < len;) {  // each number, the first and any nested ones
+        if (l[j] < '0' || l[j] > '9') {
+          out[o++] = l[j++];
+          continue;
+        }
+        unsigned long v = 0;
+        while (j < len && l[j] >= '0' && l[j] <= '9') v = v * 10 + (unsigned long)(l[j++] - '0');
+        v = c == 2 && pid == init ? 0 : (unsigned long)rt_guest_pid((long)v);  // init's parent: 0
+        o += put_dec(out + o, v);
+      }
+      done = 1;
+    }
+    if (!done) {
+      mcopy(out + o, l, (size_t)len);
+      o += len;
+    }
+    if (e < n) out[o++] = '\n';
+    i = e + 1;
+  }
+  long fd = rt_syscall(__NR_memfd_create, (long)"status", (flags & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
   if (fd < 0) return fd;
   rt_syscall(__NR_write, fd, (long)out, o, 0, 0, 0);
   rt_syscall(__NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
@@ -775,6 +936,8 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   long sc = sysctl_open(path, flags, mode, b);
   if (sc != -ENOSYS) return sc;
   sc = self_stat_open(path, flags);
+  if (sc != -ENOSYS) return sc;
+  sc = status_open(path, flags, b);
   if (sc != -ENOSYS) return sc;
   sc = members_open(path, flags, b);
   if (sc != -ENOSYS) return sc;
@@ -1115,6 +1278,32 @@ RT_NOSSP static long mount_call(const char *target) {
   return target ? rt_syscall(__NR_newfstatat, AT_FDCWD, (long)target, (long)st, 0, 0, 0) : -EFAULT;
 }
 
+// uname: the VM's kernel release and version (mkguest --kernel), as its
+// /proc/version (vm_kernel_files); the host's where the tree has none.
+#define UTS_LEN 65  // struct utsname: sysname, nodename, release, version, machine, domainname
+RT_NOSSP static long uname_call(const long a[6], char *b) {
+  long r = SYSCALL6(__NR_uname, a);
+  static const char name[] = "/.mos/proc/uname";
+  if (r || G.root_len + sizeof name > BUFSZ) return r;
+  mcopy(b, G.root, G.root_len);
+  mcopy(b + G.root_len, name, sizeof name);
+  long fd = rt_syscall(__NR_openat, AT_FDCWD, (long)b, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  char in[2 * UTS_LEN + 2];
+  long n = rt_syscall(__NR_read, fd, (long)in, sizeof in, 0, 0, 0);
+  rt_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+  char *uts = (char *)a[0];
+  for (long i = 0, field = 2; i < n && field < 4; field++) {  // "<release>\n<version>\n"
+    long e = i;
+    while (e < n && in[e] != '\n') e++;
+    if (e == n || e - i >= UTS_LEN) break;
+    mcopy(uts + field * UTS_LEN, in + i, (size_t)(e - i));
+    uts[field * UTS_LEN + (e - i)] = 0;
+    i = e + 1;
+  }
+  return 0;
+}
+
 RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   char b1[BUFSZ], b2[BUFSZ];
   const char *m;
@@ -1161,6 +1350,8 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       a[0] = rt_host_pid(a[0]);
       a[1] = rt_host_pid(a[1]);
       break;
+    case __NR_uname:
+      return uname_call(a, b1);
     // socket(PF_KEY), the only one trapped: netd opens one and closes it at
     // once, only to wait for the kernel's synchronize_rcu() when it swaps
     // its traffic statistics maps (an app may not open one). The VM's bpf

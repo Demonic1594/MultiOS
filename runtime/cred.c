@@ -20,7 +20,8 @@
 // programs and file capabilities. They are per process, not per thread: the
 // POSIX view.
 //
-// Not yet: /proc/<pid>/status.
+// /proc/<pid>/status shows them too (intercept.c): in the process itself all
+// of them, in another its euid and egid as published for SO_PEERCRED.
 //
 // Runs inside the SIGSYS handler: freestanding (see rt.h).
 #define _GNU_SOURCE
@@ -69,6 +70,16 @@ RT_NOSSP int rt_cred_in_group(unsigned g) {
   for (int i = 0; i < ngroups; i++)
     if (groups[i] == g) return 1;
   return 0;
+}
+
+// For /proc/self/status: real, effective, saved and fs ids; the groups; the
+// inheritable, permitted, effective, bounding and ambient capabilities.
+RT_NOSSP void rt_cred_status(int u[4], int g[4], const unsigned **grp, int *ngrp, uint64_t cap[5]) {
+  u[0] = uid.r, u[1] = uid.e, u[2] = uid.s, u[3] = uid.fs;
+  g[0] = gid.r, g[1] = gid.e, g[2] = gid.s, g[3] = gid.fs;
+  *grp = groups;
+  *ngrp = ngroups;
+  cap[0] = cap_inh, cap[1] = cap_prm, cap[2] = cap_eff, cap[3] = cap_bnd, cap[4] = cap_amb;
 }
 
 RT_NOSSP static void publish(void) {

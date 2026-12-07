@@ -19,7 +19,8 @@ Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs),
 stand-ins for the boot daemons whose work is done here or by the runtime, or
 that need what apps can't have (ueventd, apexd, bpfloader: install_standins;
 a minimal tree also gets MINIMAL_STANDINS for what it leaves out),
-the VM's kernel command line (.mos/proc/cmdline), the VM's configuration
+the VM's kernel command line (.mos/proc/cmdline), with --kernel the VM's
+kernel identity (write_kernel: .mos/proc/version, config.gz, uname), the VM's configuration
 (vm_config: fstab, properties, low memory killer parameters) and, for guest
 processes run before a boot, the build properties (write_props).
 
@@ -27,6 +28,8 @@ Stdlib only. Needs `debugfs` on PATH.
 """
 import argparse
 import glob
+import gzip
+import lzma
 import os
 import re
 import shutil
@@ -554,6 +557,105 @@ def write_cmdline(root):
     return line
 
 
+# The VM's kernel identity: the image's own kernel (the zip's kernel-ranchu),
+# not the host's. The framework checks the kernel against its compatibility
+# matrix at boot (VintfObject.verifyBuildAtBoot: the version must be one the
+# matrix lists, the configuration must have what it requires) and warns "There's
+# an internal problem with your device" otherwise; and the host's kernel is
+# the host's fingerprint. The runtime shows these as uname's release and
+# version, /proc/version, /proc/config.gz and kernel.osrelease/version.
+def lz4_legacy(data):
+    """Decompress an LZ4 legacy frame (the kernel's lz4 payloads)."""
+    out = bytearray()
+    p = 4  # the magic
+    while p + 4 <= len(data):
+        size = struct.unpack_from("<I", data, p)[0]
+        if size == 0x184C2102:  # a concatenated frame
+            p += 4
+            continue
+        if size == 0 or size > len(data) - p - 4:
+            break
+        src, i, end = data, p + 4, p + 4 + size
+        while i < end:
+            tok = src[i]
+            i += 1
+            n = tok >> 4
+            if n == 15:
+                while True:
+                    b = src[i]
+                    i += 1
+                    n += b
+                    if b != 255:
+                        break
+            out += src[i:i + n]
+            i += n
+            if i >= end:
+                break
+            off = src[i] | src[i + 1] << 8
+            i += 2
+            m = tok & 15
+            if m == 15:
+                while True:
+                    b = src[i]
+                    i += 1
+                    m += b
+                    if b != 255:
+                        break
+            m += 4
+            st = len(out) - off
+            if off >= m:
+                out += out[st:st + m]
+            else:
+                for k in range(m):
+                    out.append(out[st + k])
+        p = end
+    return bytes(out)
+
+
+def kernel_image(data):
+    """The uncompressed kernel: an arm64 Image.gz, or an x86 bzImage's payload."""
+    if data[:2] == b"\x1f\x8b":
+        return gzip.decompress(data)
+    if data[0x202:0x206] == b"HdrS":  # x86 boot protocol: payload after the setup code
+        setup = ((data[0x1f1] or 4) + 1) * 512
+        off, size = struct.unpack_from("<II", data, 0x248)
+        payload = data[setup + off:setup + off + size]
+        if payload[:2] == b"\x1f\x8b":
+            return gzip.decompress(payload)
+        if payload[:6] == b"\xfd7zXZ\x00":
+            return lzma.decompress(payload)
+        if payload[:4] == b"\x02\x21\x4c\x18":
+            return lz4_legacy(payload)
+    return data
+
+
+def write_kernel(root, kernel):
+    """.mos/proc/{version,config.gz,uname,sys/kernel/*} from the kernel binary."""
+    img = kernel_image(open(kernel, "rb").read())
+    banner = re.search(rb"Linux version (\S+) \([^\n]*\) (#\d+ [^\n]*)\n", img)
+    if not banner:
+        raise SystemExit(f"{kernel}: no kernel version banner")
+    release, version = banner.group(1).decode(), banner.group(2).decode()
+    d = os.path.join(root, ".mos/proc")
+    os.makedirs(os.path.join(d, "sys/kernel"), exist_ok=True)
+    with open(os.path.join(d, "version"), "wb") as f:
+        f.write(banner.group(0))
+    with open(os.path.join(d, "uname"), "w") as f:  # read by the runtime's uname
+        f.write(f"{release}\n{version}\n")
+    with open(os.path.join(d, "sys/kernel/osrelease"), "w") as f:
+        f.write(release + "\n")
+    with open(os.path.join(d, "sys/kernel/version"), "w") as f:
+        f.write(version + "\n")
+    i = img.find(b"IKCFG_ST")  # CONFIG_IKCONFIG: the gzipped configuration
+    j = img.find(b"IKCFG_ED", i)
+    if i >= 0 and j > i:
+        cfg = img[i + 8:j]
+        gzip.decompress(cfg)  # a whole gzip stream
+        with open(os.path.join(d, "config.gz"), "wb") as f:
+            f.write(cfg)
+    return release + (", with its configuration" if i >= 0 else "")
+
+
 # The VM's own configuration, where the image's is for a device with a kernel
 # and disks of its own.
 VM_FSTAB = """# MultiOS VM fstab. The guest tree is the VM's disk: system, vendor, product
@@ -816,6 +918,7 @@ def main():
     ap.add_argument("staging", help="full guest root (reused if it already holds a system/ dir)")
     ap.add_argument("--only", nargs="*", default=[], help="guest programs for a minimal tree")
     ap.add_argument("--out", help="where to write the minimal tree (with --only)")
+    ap.add_argument("--kernel", help="the image's kernel (kernel-ranchu): the VM's kernel identity")
     a = ap.parse_args()
 
     root = os.path.abspath(a.staging)
@@ -843,6 +946,8 @@ def main():
     print("selinuxfs classes:", make_selinuxfs(root))
     print("stand-ins:", ", ".join(install_standins(root)))
     print("kernel command line:", write_cmdline(root))
+    if a.kernel:
+        print("kernel:", write_kernel(root, a.kernel))
     print("VM configuration:", ", ".join(vm_config(root)))
     print("build properties before a boot:", write_props(root, root))
 
@@ -871,6 +976,8 @@ def main():
         for d in MINIMAL_DIRS:
             os.makedirs(os.path.join(out, d.lstrip("/")), exist_ok=True)
         write_cmdline(out)
+        if a.kernel:
+            write_kernel(out, a.kernel)
         write_props(root, out)
         print(f"minimal tree: {len(files)} files, {len(links)} symlinks -> {out}")
 
