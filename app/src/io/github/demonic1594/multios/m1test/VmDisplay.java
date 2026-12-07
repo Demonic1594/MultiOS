@@ -58,6 +58,7 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   private OutputStream inputOut;  // inputLock
   private volatile long touches;
   private volatile long frames, firstAt, lastAt;
+  private volatile double brightest;  // the most lit of the frames sampled (every 8th)
   private volatile String status = "not connected";
 
   VmDisplay(Context c) {
@@ -70,6 +71,7 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
     stop();
     frames = 0;
     touches = 0;
+    brightest = 0;
     inputPath = new File(new File(path).getParentFile(), "input/ctl").getPath();
     status = "waiting for " + path;
     Thread t = new Thread(() -> run(path), "vm-display");
@@ -120,17 +122,28 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   /** The part of the last frame's pixels that aren't black (sampled). */
   double litFraction() {
     synchronized (drawLock) {
-      if (last == null) return 0;
-      int w = last.getWidth(), h = last.getHeight(), lit = 0, all = 0;
-      int[] row = new int[w];
-      for (int y = 0; y < h; y += 4) {
-        last.getPixels(row, 0, w, 0, y, w, 1);
-        for (int x = 0; x < w; x += 2, all++) {
-          if ((row[x] & 0xffffff) != 0) lit++;
-        }
-      }
-      return all > 0 ? (double) lit / all : 0;
+      return last == null ? 0 : lit(last);
     }
+  }
+
+  /**
+   * The same for the most lit frame of every 8th since {@link #start}: a frame that happens to be
+   * dark last (the boot animation's logo is mostly dark) doesn't mean none was drawn.
+   */
+  double brightestFraction() {
+    return Math.max(brightest, litFraction());
+  }
+
+  private static double lit(Bitmap b) {
+    int w = b.getWidth(), h = b.getHeight(), lit = 0, all = 0;
+    int[] row = new int[w];
+    for (int y = 0; y < h; y += 4) {
+      b.getPixels(row, 0, w, 0, y, w, 1);
+      for (int x = 0; x < w; x += 2, all++) {
+        if ((row[x] & 0xffffff) != 0) lit++;
+      }
+    }
+    return all > 0 ? (double) lit / all : 0;
   }
 
   /** The last frame, as a PNG. */
@@ -188,6 +201,7 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
       synchronized (drawLock) {
         bmp.copyPixelsFromBuffer(px);  // RGBA bytes, as ARGB_8888 keeps them
         last = bmp;
+        if (frames % 8 == 0) brightest = Math.max(brightest, lit(bmp));
       }
       release.putInt(0, RELEASE).putInt(4, slot).putInt(8, 0).putInt(12, 0);
       out.write(release.array());

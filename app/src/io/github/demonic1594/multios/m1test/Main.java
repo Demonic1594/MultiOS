@@ -420,13 +420,14 @@ public class Main extends Activity {
       if (shown) {
         display.stop();
         long n = display.frames();
-        double lit = display.litFraction();
-        if (n > 0 && lit > 0) {
+        double lit = display.litFraction(), most = display.brightestFraction();
+        if (n > 0 && most > 0) {
           line(String.format(Locale.ROOT, "  [PASS] the app's window drew the VM's frames: %d, %.1f a second;"
-              + " the last one %.1f%% lit (files/display.png)", n, display.fps(), 100 * lit));
+              + " the last one %.1f%% lit, the brightest %.1f%% (files/display.png: the last)", n, display.fps(),
+              100 * lit, 100 * most));
         } else {
-          line("  [FAIL] the app's window drew the VM's frames: " + n + " drawn, the last one "
-              + (n > 0 ? "black" : "none") + " (" + display.status() + ")");
+          line("  [FAIL] the app's window drew the VM's frames: " + n + " drawn, "
+              + (n > 0 ? "all black" : "none") + " (" + display.status() + ")");
           if (st == 0) st = 1;
         }
         display.saveLast(new File(files, "display.png"));
