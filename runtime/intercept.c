@@ -1438,6 +1438,7 @@ RT_NOSSP static long pipe_open(long flags, char *b) {
     rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
     return r == -ECONNREFUSED ? -ENOENT : r;  // -ENOENT also when nothing listens there
   }
+  rt_let_renderer_read();  // it may become a rendering connection (asdev.c)
   return s;
 }
 

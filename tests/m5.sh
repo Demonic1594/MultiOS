@@ -51,11 +51,14 @@ mkvm() {
   fi
   mkdir -p "$v" || exit 2
   for e in "$G"/* "$G"/.mos; do
-    [ -e "$e" ] || continue
+    [ -e "$e" ] || [ -L "$e" ] || continue
     n=${e##*/}
-    case " $PARTS data " in *" $n "*) continue ;; esac
-    cp -R "$e" "$v/" || exit 2
+    case " $PARTS data bin " in *" $n "*) continue ;; esac
+    cp -RP "$e" "$v/" || exit 2
   done
+  # The VM's /bin is the link below. (On the emulator the tree has had a
+  # bin of its own by now, which wasn't a link into /system: what it is.)
+  if [ -e "$G/bin" ] || [ -L "$G/bin" ]; then echo "  (the tree's own bin, not copied: $(ls -ld "$G/bin" 2>&1))"; fi
   mkdir -p "$v/data/local/tmp"
   cp "$BT" "$v/data/local/tmp/mos-bindertest" && chmod 755 "$v/data/local/tmp/mos-bindertest"
   for p in $PARTS; do [ -e "$G/$p" ] && ln -s "$G/$p" "$v/$p"; done

@@ -270,7 +270,10 @@ Full design: `docs/DESIGN.md`.
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.
 The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
-milestone's test script from inside an app; add new ones to its asset list.
+milestone's test script from inside an app (after each install or update,
+and with "Run tests"); add new ones to its asset list. Its "VMs" list
+(`Vms.java`, `FullVm.java`) makes, starts, shows, renames, resets and
+deletes VMs of the full image on one shared tree (`docs/M5.md`, step 1c).
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home
 screen; M5 the P0 identity features.
 

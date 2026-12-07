@@ -79,10 +79,25 @@ struct as_state {  // the memfd's first page
 };
 _Static_assert(sizeof(struct as_state) <= AS_PAGE, "the state is one page");
 
+// The renderer reads the blocks a process drew in from its memory
+// (render/mos_render.cpp: /proc/PID/mem, process_vm_readv), as a debugger
+// would. Where Yama restricts that to a process's ancestors (ptrace_scope 1,
+// as on Ubuntu), the process says any process may (the renderer isn't its
+// ancestor); the kernel's other checks still apply: the same user, and on
+// Android SELinux (an app may ptrace its own processes). Without Yama the
+// call fails (EINVAL) and nothing is needed. Not inherited across fork: each
+// process that opens the device, or the pipe to the renderer, says it.
+#define PR_SET_PTRACER 0x59616d61
+#define PR_SET_PTRACER_ANY (-1L)
+RT_NOSSP void rt_let_renderer_read(void) {
+  rt_prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+}
+
 // open(): a fresh memfd holding a fresh device state.
 RT_NOSSP long rt_as_open(long flags) {
   long fd = SYS(__NR_memfd_create, AS_NAME, (flags & O_CLOEXEC) ? 1 /* MFD_CLOEXEC */ : 0, 0, 0, 0, 0);
   if (fd < 0) return fd;
+  rt_let_renderer_read();
   struct as_state init;
   rt_memset(&init, 0, sizeof init);
   init.magic = AS_MAGIC;

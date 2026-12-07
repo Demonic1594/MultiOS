@@ -145,6 +145,7 @@ int rt_pipesrv_start(const char *dir);
 #define RT_AS_NCMDS 5
 extern const unsigned int rt_as_cmds[RT_AS_NCMDS];
 long rt_as_open(long flags);
+void rt_let_renderer_read(void);  // the renderer may read this process's memory (Yama)
 long rt_as_ioctl(long fd, unsigned long cmd, long arg);  // -ENOSYS: not ours
 void rt_as_fix_stat(long fd, void *st, int statx);  // fd's stat result (fd -1: by path)
 long rt_binder_dup(long nr, const long a[6]);  // dup2/dup3 with a[1] in the range

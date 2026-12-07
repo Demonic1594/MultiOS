@@ -1,6 +1,7 @@
 package io.github.demonic1594.multios.m1test;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -14,6 +15,8 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -51,8 +54,11 @@ import java.util.Locale;
  * Download/multios-full-out.txt). The last frame the
  * window drew goes to files/display.png.
  *
- * <p>"Full VM" boots the whole Android 12 image instead ({@link FullVm}),
- * fetched from Google and staged on the phone the first time.
+ * <p>The tests run after each install or update (or when the last run didn't
+ * finish), and again with "Run tests". "VMs" shows the VM list ({@link Vms}):
+ * VMs of the whole Android 12 image, fetched from Google and staged on the phone
+ * the first time, on one shared tree; each can be started, stopped, shown in the
+ * window, renamed, reset or deleted, and several run at once ({@link FullVm}).
  */
 public class Main extends Activity {
   private static final String TAG = "MultiOS";
@@ -65,8 +71,10 @@ public class Main extends Activity {
   private VmDisplay display;
   private final StringBuilder output = new StringBuilder();
   private volatile boolean running;
-  private FullVm fullVm;
-  private Button full;
+  private Vms vms;
+  private LinearLayout vmPanel;
+  private ScrollView vmScroll;
+  private volatile Vms.Vm shown;  // the VM in the window
 
   @Override
   protected void onCreate(Bundle state) {
@@ -77,17 +85,20 @@ public class Main extends Activity {
 
     LinearLayout buttons = new LinearLayout(this);
     Button again = new Button(this);
-    again.setText("Run again");
-    again.setOnClickListener(v -> start());
+    again.setText("Run tests");
+    again.setOnClickListener(v -> {
+      if (vms.anyRunning()) line("(stop the VMs first: the tests need the window and the memory)");
+      else start();
+    });
     Button share = new Button(this);
     share.setText("Share");
     share.setOnClickListener(v -> share());
-    full = new Button(this);
-    full.setText("Full VM");
-    full.setOnClickListener(v -> fullVm());
+    Button list = new Button(this);
+    list.setText("VMs");
+    list.setOnClickListener(v -> vmScroll.setVisibility(vmScroll.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
     buttons.addView(again);
     buttons.addView(share);
-    buttons.addView(full);
+    buttons.addView(list);
 
     text = new TextView(this);
     text.setTypeface(Typeface.MONOSPACE);
@@ -101,62 +112,212 @@ public class Main extends Activity {
     display = new VmDisplay(this);
     display.setVisibility(View.GONE);  // until a VM with a renderer boots
 
+    vmPanel = new LinearLayout(this);
+    vmPanel.setOrientation(LinearLayout.VERTICAL);
+    vmPanel.setPadding(pad, 0, pad, 0);
+    vmScroll = new ScrollView(this);
+    vmScroll.addView(vmPanel);
+
     root.addView(buttons);
+    root.addView(vmScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT));
     root.addView(display, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     setContentView(root);
-    fullVm = new FullVm(this, display, getFilesDir(), getApplicationInfo().nativeLibraryDir);
-    start();
+    vms = new Vms(this, getFilesDir(), getApplicationInfo().nativeLibraryDir);
+    buildVmPanel();
+    if (testsDue()) {
+      start();
+    } else {
+      line("The tests ran after this install (Download/multios-app-out.txt); \"Run tests\" runs them again.");
+      line("VMs: \"New VM\" makes one (the first time the app fetches and stages the image); \"Start\" boots it.");
+    }
   }
 
   @Override
   protected void onDestroy() {
-    fullVm.stop();
+    vms.stop();
+    for (Vms.Vm v : vms.list()) {
+      FullVm r = v.runner;
+      if (r != null) r.stop();
+    }
+    display.stop();
     super.onDestroy();
   }
 
-  /** Boot the full image (once the tests are done), or power it off. */
-  private void fullVm() {
-    if (fullVm.running()) {
-      if (!fullVm.stopping()) line("(powering the full VM off)");
-      fullVm.stop();
-      full.setText("Full VM");
-      return;
+  /** After an install or update, or when the last run didn't finish. */
+  private boolean testsDue() {
+    try {
+      PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+      File work = new File(getFilesDir(), "work");
+      return !new File(getFilesDir(), "test-done").isFile()
+          || !(pi.versionName + "/" + pi.lastUpdateTime).equals(readText(new File(work, "stamp")));
+    } catch (Exception e) {
+      return true;
     }
-    if (running) {
-      line("(the tests are still running: \"Full VM\" once they are done)");
-      return;
-    }
-    running = true;
-    synchronized (output) {
-      output.setLength(0);
-    }
-    text.setText("");
-    full.setText("Stop VM");
-    new Thread(() -> {
-      try {
-        fullVm.run();
-      } catch (Throwable t) {
-        line("ERROR: " + t);
-        Log.e(TAG, "full VM failed", t);
-      } finally {
-        running = false;
-        String all;
-        synchronized (output) {
-          all = output.toString();
-        }
-        try {
-          writeText(new File(getFilesDir(), "full-vm-out.txt"), all);
-        } catch (IOException ignored) {
-        }
-        line(saveToDownloads(all, "multios-full-out.txt"));
-        runOnUiThread(() -> full.setText(fullVm.running() ? "Stop VM" : "Full VM"));
-      }
-    }, "multios-full-vm").start();
   }
 
-  void showDisplay() {
+  // ---- the VM list ----
+
+  /** A VM's state changed: the list shows it. */
+  void vmsChanged() {
+    runOnUiThread(this::buildVmPanel);
+  }
+
+  Vms.Vm shown() {
+    return shown;
+  }
+
+  /** A VM began to boot: the window shows it unless it shows another that runs. */
+  void vmStarted(Vms.Vm vm) {
+    Vms.Vm s = shown;
+    if (s == null || s.runner == null) show(vm);
+    vmsChanged();
+  }
+
+  private void show(Vms.Vm vm) {
+    shown = vm;
     runOnUiThread(() -> display.setVisibility(View.VISIBLE));
+    display.start(new File(vm.root, ".mos/display").getPath());
+    vmsChanged();
+  }
+
+  private void buildVmPanel() {
+    vmPanel.removeAllViews();
+    Button add = smallButton("New VM", true, v -> background("making a VM", () -> {
+      Vms.Vm vm = vms.create();
+      line("(" + vm.name + " made: " + vm.root + ")");
+    }));
+    vmPanel.addView(add);
+    for (Vms.Vm vm : vms.list()) {
+      FullVm r = vm.runner;
+      boolean active = r != null, free = !active && vm.busy == null;
+      String what = vm.busy != null ? vm.busy : active ? r.state() : "stopped";
+      TextView t = new TextView(this);
+      t.setText(vm.name + ": " + what + (shown == vm && active ? ", in the window" : ""));
+      t.setTypeface(Typeface.DEFAULT_BOLD);
+      LinearLayout row = new LinearLayout(this);
+      row.addView(smallButton(active ? "Stop" : "Start", vm.busy == null && !(active && r.stopping()), v -> {
+        if (active) stopVm(vm);
+        else startVm(vm);
+      }));
+      row.addView(smallButton("Show", active && shown != vm, v -> new Thread(() -> show(vm)).start()));
+      row.addView(smallButton("Rename", true, v -> rename(vm)));
+      row.addView(smallButton("Reset", free, v -> confirm("Reset " + vm.name + "?",
+          "Its data goes; it boots as a new device would.", () -> background("resetting " + vm.name, () -> {
+            vms.reset(vm);
+            line("(" + vm.name + " reset)");
+          }))));
+      row.addView(smallButton("Delete", free, v -> confirm("Delete " + vm.name + "?",
+          "The VM and its data go.", () -> background("deleting " + vm.name, () -> {
+            vms.delete(vm);
+            line("(" + vm.name + " deleted)");
+          }))));
+      HorizontalScrollView h = new HorizontalScrollView(this);
+      h.addView(row);
+      vmPanel.addView(t);
+      vmPanel.addView(h);
+    }
+  }
+
+  private Button smallButton(String label, boolean enabled, View.OnClickListener l) {
+    Button b = new Button(this);
+    b.setText(label);
+    b.setAllCaps(false);
+    b.setMinWidth(0);
+    b.setMinimumWidth(0);
+    b.setEnabled(enabled);
+    b.setOnClickListener(l);
+    return b;
+  }
+
+  private void startVm(Vms.Vm vm) {
+    if (running) {
+      line("(the tests are still running: start a VM once they are done)");
+      return;
+    }
+    FullVm r = new FullVm(this, display, vms, vm);
+    vm.runner = r;
+    vmsChanged();
+    new Thread(() -> {
+      try {
+        vms.stage();
+        if (!r.stopping()) r.run();
+        r.waitFor();
+      } catch (Throwable t) {
+        line("[" + vm.name + "] ERROR: " + t);
+        Log.e(TAG, vm.name + " failed", t);
+        r.stop();
+      } finally {
+        vm.runner = null;
+        line("[" + vm.name + "] powered off");
+        if (shown == vm) {
+          shown = null;
+          display.stop();
+          for (Vms.Vm o : vms.list()) {
+            if (o.runner != null) {
+              show(o);
+              break;
+            }
+          }
+        }
+        vmsChanged();
+      }
+    }, "multios-vm-" + vm.id).start();
+  }
+
+  private void stopVm(Vms.Vm vm) {
+    FullVm r = vm.runner;
+    if (r == null) return;
+    line("(" + vm.name + ": powering it off)");
+    r.stop();
+    vmsChanged();
+  }
+
+  private void rename(Vms.Vm vm) {
+    EditText e = new EditText(this);
+    e.setText(vm.name);
+    e.setSingleLine();
+    new AlertDialog.Builder(this).setTitle("Rename " + vm.name).setView(e)
+        .setPositiveButton("Rename", (d, w) -> {
+          String n = e.getText().toString().trim().replaceAll("\\s+", " ");
+          if (n.isEmpty()) return;
+          try {
+            vms.rename(vm, n);
+          } catch (IOException x) {
+            line("(could not rename it: " + x + ")");
+          }
+          buildVmPanel();
+        })
+        .setNegativeButton("Cancel", null).show();
+  }
+
+  private void confirm(String title, String message, Runnable yes) {
+    new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+        .setPositiveButton("Yes", (d, w) -> yes.run()).setNegativeButton("Cancel", null).show();
+  }
+
+  private interface Job {
+    void run() throws Exception;
+  }
+
+  /** A job on the VMs' files, off the UI thread; the list shows the result. */
+  private void background(String what, Job job) {
+    if (running) {
+      line("(the tests are still running: " + what + " once they are done)");
+      return;
+    }
+    vmsChanged();
+    new Thread(() -> {
+      try {
+        job.run();
+      } catch (Throwable t) {
+        line("ERROR " + what + ": " + t);
+        Log.e(TAG, what, t);
+      } finally {
+        vmsChanged();
+      }
+    }, "multios-vms").start();
   }
 
   private void start() {

@@ -56,7 +56,7 @@ cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 cp "build/mos-render-android-$arch" "$out/lib/$abi/libmosrender.so"
 cp "build/mos-unpack-android-$arch" "$out/lib/$abi/libmosunpack.so"
-# The full VM (FullVm.java): Google's zip for this ABI (as ci/guest.sh fetches
+# The VMs (Vms.java): Google's zip for this ABI (as ci/guest.sh fetches
 # it: name and SHA-1) and the configuration mkguest wrote for its tree.
 cp "build/overlay-$arch.tar.gz" "$out/assets/overlay.tar.gz"
 image=$(sed -n "s/^  $arch) zip=\([^ ]*\) sha1=\([0-9a-f]*\) ;;\$/\1 \2/p" ci/guest.sh)
