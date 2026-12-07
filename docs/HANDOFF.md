@@ -158,9 +158,9 @@ Full design: `docs/DESIGN.md`.
   guest's ids) and the image's own kernel identity (`mkguest --kernel`:
   uname, `/proc/version`, `/proc/config.gz`). The full image now boots to
   `sys.boot_completed=1` with no warning dialog; the screen is Settings'
-  `FallbackHome` (user 0 not unlocked yet). mkguest still installs the
-  bpfloader stand-in in the minimal tree (it has no netd); the full tree
-  can take the real one.
+  `FallbackHome` (user 0 not unlocked yet). mkguest installs the
+  bpfloader stand-in in the minimal tree only (it has no netd); the full
+  tree runs the real one.
 - **M4 step 1 (input): DONE** (CI's emulator, run 47668704695; the phone: 40
   touches read by the guest during the hold) (`docs/M4.md`,
   `docs/results/M4.md`): the runtime makes `/dev/input` at boot (EventHub
@@ -238,8 +238,14 @@ Full design: `docs/DESIGN.md`.
    Steps 1 (input), most of 2 and 3 are done: the full image boots to the
    Launcher3 home screen on the development machine (binder's security
    context, the VM's bind mounts, no app data isolation, no Bluetooth).
-   Next: the full framework in the test app (step 4, options A to C in
-   docs/M4.md), so the phone shows the home screen; netlink and NFLOG (2c),
+   Step 4 built (docs/M4.md, "Step 4"): the test app's "Full VM" button
+   downloads Google's zip, `mos-unpack` (tools/unpack.c) stages it on the
+   phone and mkguest's overlay (`--overlay`) goes on top; CI checks that the
+   two make mkguest's tree. A tree staged that way boots to the home screen
+   on the development machine, after three fixes a fresh tree needed (init's
+   /linkerconfig bind, the staged APEX list kept, Google's bpfloader in the
+   full tree) and a netlink fallback for the phone (uevent sockets, route
+   groups). Next: the phone's run of "Full VM"; netlink and NFLOG (2c),
    iptables, marks and /proc/sys/net (2d); webview_zygote (its own
    `/data/user/0` link). A zero-copy display path (B or C in `docs/M3.md`, "Step 4:
    Choices") when frame cost matters.

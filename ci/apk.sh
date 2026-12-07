@@ -2,8 +2,9 @@
 # Build the test app (build/multios-test-ARCH.apk) without Gradle: aapt2 link
 # (manifest + assets), javac, d8, zip in classes.dex and the native programs,
 # zipalign, apksigner. Inputs: build/mos-run-android-ARCH,
-# build/mos-bindertest-android-ARCH, build/mos-render-android-ARCH and
-# build/guest-ARCH.tar.gz (ci/build.sh, render/build.sh, ci/guest.sh),
+# build/mos-bindertest-android-ARCH, build/mos-render-android-ARCH,
+# build/mos-unpack-android-ARCH, build/guest-ARCH.tar.gz and
+# build/overlay-ARCH.tar.gz (ci/build.sh, render/build.sh, ci/guest.sh),
 # tests/m1.sh, tests/m2.sh, tests/m2b.sh, app/.
 #
 #   ci/apk.sh arm64|x86_64
@@ -51,6 +52,13 @@ cp tests/m1.sh tests/m2.sh tests/m2b.sh "$out/assets/"
 cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 cp "build/mos-render-android-$arch" "$out/lib/$abi/libmosrender.so"
+cp "build/mos-unpack-android-$arch" "$out/lib/$abi/libmosunpack.so"
+# The full VM (FullVm.java): Google's zip for this ABI (as ci/guest.sh fetches
+# it: name and SHA-1) and the configuration mkguest wrote for its tree.
+cp "build/overlay-$arch.tar.gz" "$out/assets/overlay.tar.gz"
+image=$(sed -n "s/^  $arch) zip=\([^ ]*\) sha1=\([0-9a-f]*\) ;;\$/\1 \2/p" ci/guest.sh)
+[ -n "$image" ] || { echo "no image for $arch in ci/guest.sh" >&2; exit 1; }
+echo "$image" > "$out/assets/image.txt"
 
 # CI checkouts are shallow, so prefer the run number there.
 version_code=${GITHUB_RUN_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}
@@ -63,7 +71,7 @@ javac -nowarn --release 11 -cp "$JAR" -d "$out/classes" $(find app/src -name '*.
 "$BT/d8" --release --min-api $MIN_SDK --lib "$JAR" --output "$out/dex" \
   $(find "$out/classes" -name '*.class')
 (cd "$out/dex" && zip -q ../unsigned.apk classes.dex)
-(cd "$out" && zip -q unsigned.apk "lib/$abi/libmosrun.so" "lib/$abi/libmosrender.so")
+(cd "$out" && zip -q unsigned.apk "lib/$abi/libmosrun.so" "lib/$abi/libmosrender.so" "lib/$abi/libmosunpack.so")
 "$BT/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"
 
 ks=build/m1-test.keystore

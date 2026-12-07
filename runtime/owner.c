@@ -481,7 +481,9 @@ RT_NOSSP long rt_vm_unbind(const char *target) {
 // none.
 RT_NOSSP size_t rt_vm_bound(const char *p, char *src, size_t cap) {
   size_t best = 0;
-  if (!V) return 0;
+  // Only in a VM: a program run outside one (mos-run without -b or -a, which
+  // clears init_pid) sees the tree as it is, not the last boot's mounts.
+  if (!V || !rt_vm_init_pid()) return 0;
   for (int i = 0; i < MNT_N; i++) {
     struct mnt_ent *c = &V->mnt[i];
     if (!__atomic_load_n(&c->used, __ATOMIC_ACQUIRE)) continue;

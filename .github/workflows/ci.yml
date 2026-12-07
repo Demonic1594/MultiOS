@@ -30,10 +30,12 @@ jobs:
         run: cd build && ./probe-host
       - uses: actions/cache@v4
         with:
-          path: build/guest-x86_64.tar.gz
-          key: guest-x86_64-${{ hashFiles('tools/mkguest.py', 'ci/guest.sh') }}
-      - name: Build Android 12 x86_64 guest tree
-        run: test -f build/guest-x86_64.tar.gz || ci/guest.sh x86_64
+          path: |
+            build/guest-x86_64.tar.gz
+            build/overlay-x86_64.tar.gz
+          key: guest-x86_64-${{ hashFiles('tools/mkguest.py', 'tools/unpack.c', 'ci/guest.sh') }}
+      - name: Build Android 12 x86_64 guest tree (and check mos-unpack against it)
+        run: test -f build/guest-x86_64.tar.gz -a -f build/overlay-x86_64.tar.gz || ci/guest.sh x86_64
       - name: M1 loader test on x86_64 Linux
         run: |
           mkdir -p build/guest && tar -xzf build/guest-x86_64.tar.gz -C build/guest
@@ -60,7 +62,9 @@ jobs:
             build/mos-run-android-x86_64
             build/mos-bindertest-android-x86_64
             build/mos-render-android-x86_64
+            build/mos-unpack-android-x86_64
             build/guest-x86_64.tar.gz
+            build/overlay-x86_64.tar.gz
             build/multios-test-x86_64.apk
       - uses: actions/upload-artifact@v4
         with:
@@ -69,6 +73,7 @@ jobs:
             build/mos-run-android-arm64
             build/mos-bindertest-android-arm64
             build/mos-render-android-arm64
+            build/mos-unpack-android-arm64
 
   # M3 step 2: the VM's renderer (gfxstream's host renderer, render/build.sh)
   # on Mesa's llvmpipe, and the guest's own EGL coming up on it.
@@ -129,10 +134,12 @@ jobs:
         run: cd build && ./probe-arm64
       - uses: actions/cache@v4
         with:
-          path: build/guest-arm64.tar.gz
-          key: guest-arm64-${{ hashFiles('tools/mkguest.py', 'ci/guest.sh') }}
-      - name: Build Android 12 arm64 guest tree
-        run: test -f build/guest-arm64.tar.gz || ci/guest.sh arm64
+          path: |
+            build/guest-arm64.tar.gz
+            build/overlay-arm64.tar.gz
+          key: guest-arm64-${{ hashFiles('tools/mkguest.py', 'tools/unpack.c', 'ci/guest.sh') }}
+      - name: Build Android 12 arm64 guest tree (and check mos-unpack against it)
+        run: test -f build/guest-arm64.tar.gz -a -f build/overlay-arm64.tar.gz || ci/guest.sh arm64
       - name: M1 loader test on ARM64 Linux (real arm64 Android binaries)
         run: |
           mkdir -p build/guest && tar -xzf build/guest-arm64.tar.gz -C build/guest
@@ -144,7 +151,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: guest-arm64
-          path: build/guest-arm64.tar.gz
+          path: |
+            build/guest-arm64.tar.gz
+            build/overlay-arm64.tar.gz
 
   # For the phone: the Termux kit (mos-run, guest tree, tests in one zip) and
   # the test app (the same tests from inside an ordinary app).

@@ -1,0 +1,300 @@
+package io.github.demonic1594.multios.m1test;
+
+import android.os.SystemClock;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * The full Android 12 image in the app (docs/M4.md, step 4). The image is
+ * Google's own emulator system image, which the app fetches from the SDK's
+ * download server once (the zip and SHA-1 ci/guest.sh uses, in the asset
+ * image.txt) and stages into a guest tree on the phone with mos-unpack
+ * (tools/unpack.c). The VM's configuration comes from the asset overlay.tar.gz
+ * (mkguest --overlay), unpacked on top. The tree is staged again when the
+ * image, the overlay or mos-unpack changes; the zip stays for that.
+ *
+ * <p>The VM then boots with the renderer, its display in the app's window
+ * with touch. Once it reports sys.boot_completed (or after a time limit) the
+ * app takes the guest's log: a summary goes to the output, the whole log to
+ * Download/multios-full-logcat.txt, the last frame to files/full-vm.png. The
+ * VM keeps running until {@link #stop()}.
+ */
+final class FullVm {
+  private static final String BASE = "https://dl.google.com/android/repository/sys-img/android/";
+  private static final long BOOT_LIMIT_MS = 360_000, AFTER_BOOT_MS = 45_000;
+
+  private final Main main;
+  private final VmDisplay display;
+  private final File files, vm, tree;
+  private final String mosRun, mosRender, mosUnpack;
+  private volatile Process proc;
+  private volatile boolean stopping;
+
+  FullVm(Main main, VmDisplay display, File files, String libDir) {
+    this.main = main;
+    this.display = display;
+    this.files = files;
+    this.vm = new File(files, "vm");
+    this.tree = new File(vm, "full");
+    this.mosRun = libDir + "/libmosrun.so";
+    this.mosRender = libDir + "/libmosrender.so";
+    this.mosUnpack = libDir + "/libmosunpack.so";
+  }
+
+  boolean running() {
+    Process p = proc;
+    return p != null && p.isAlive();
+  }
+
+  void stop() {
+    stopping = true;
+    Process p = proc;
+    if (p != null) p.destroy();
+    display.stop();
+  }
+
+  /** Stage the tree if needed, boot it, report; returns once the boot report is out (the VM keeps running). */
+  void run() throws Exception {
+    stopping = false;
+    main.line("== Full VM: the whole Android 12 image (docs/M4.md, step 4) ==");
+    if (!vm.isDirectory() && !vm.mkdirs()) throw new IOException("cannot create " + vm);
+    String[] image = new String(Main.readAsset(main, "image.txt"), StandardCharsets.UTF_8).trim().split("\\s+");
+    String zipName = image[0], zipSha1 = image[1];
+    File zip = new File(vm, zipName);
+    byte[] overlay = Main.readAsset(main, "overlay.tar.gz");
+    String stamp = zipSha1 + " " + hex(sha1(overlay)) + " " + hex(sha1(readFile(new File(mosUnpack)))) + "\n";
+    File stampFile = new File(tree, ".mos/staged");
+    if (!stamp.equals(Main.readText(stampFile))) {
+      if (!zip.isFile()) download(zipName, zipSha1, zip);
+      main.line("  staging the guest tree (mos-unpack) into " + tree);
+      long t0 = SystemClock.elapsedRealtime();
+      Main.exec("/system/bin/rm", "-rf", tree.getPath(), tree.getPath() + ".work");
+      int st = stream(new ProcessBuilder(mosUnpack, zip.getPath(), tree.getPath()), "    ");
+      if (st != 0) throw new IOException("mos-unpack: exit status " + st);
+      File ov = new File(vm, "overlay.tar.gz");
+      try (OutputStream o = new FileOutputStream(ov)) {
+        o.write(overlay);
+      }
+      Main.exec("/system/bin/tar", "-xzf", ov.getPath(), "-C", tree.getPath());
+      ov.delete();
+      Main.writeText(stampFile, stamp);
+      main.line(String.format(Locale.ROOT, "  [PASS] staged in %.0f s (the zip stays in %s for the next staging)",
+          (SystemClock.elapsedRealtime() - t0) / 1000.0, vm));
+    } else {
+      main.line("  the guest tree is staged already: " + tree);
+    }
+    if (stopping) return;
+
+    main.line("  booting it with the renderer (mos-run -b -g mos-render)");
+    File out = new File(vm, "vm-out.txt");
+    ProcessBuilder pb = new ProcessBuilder(mosRun, "-b", "-g", mosRender, "-r", tree.getPath(),
+        "/system/bin/init", "second_stage").redirectErrorStream(true).redirectOutput(out);
+    long t0 = SystemClock.elapsedRealtime();
+    proc = pb.start();
+    main.showDisplay();
+    display.start(tree.getPath() + "/.mos/display");
+
+    // Progress, from the guest's properties (a process that joins the VM).
+    String[][] marks = {
+      {"init.svc.servicemanager", "running", "servicemanager"},
+      {"init.svc.surfaceflinger", "running", "SurfaceFlinger"},
+      {"init.svc.netd", "running", "netd"},
+      {"init.svc.zygote", "running", "zygote"},
+      {"sys.system_server.start_count", "1", "system_server"},
+      {"sys.boot_completed", "1", "sys.boot_completed"},
+    };
+    boolean[] seen = new boolean[marks.length];
+    boolean booted = false;
+    while (!stopping && SystemClock.elapsedRealtime() - t0 < BOOT_LIMIT_MS) {
+      if (!proc.isAlive()) {
+        main.line("  [FAIL] the VM stopped: mos-run exit status " + proc.exitValue());
+        break;
+      }
+      SystemClock.sleep(3000);
+      for (int i = 0; i < marks.length; i++) {
+        if (seen[i]) continue;
+        String v = attach("/system/bin/getprop", marks[i][0]).trim();
+        if (v.equals(marks[i][1])) {
+          seen[i] = true;
+          main.line(String.format(Locale.ROOT, "  [INFO] %s at %.0f s", marks[i][2],
+              (SystemClock.elapsedRealtime() - t0) / 1000.0));
+        }
+      }
+      if (seen[marks.length - 1]) {
+        booted = true;
+        break;
+      }
+    }
+    if (stopping) return;
+    main.line((booted ? "  [PASS] " : "  [FAIL] ") + "sys.boot_completed"
+        + (booted ? "" : " (not within " + BOOT_LIMIT_MS / 1000 + " s)"));
+    if (booted) SystemClock.sleep(AFTER_BOOT_MS);  // the launcher comes after boot_completed
+    report();
+  }
+
+  private void report() throws Exception {
+    File log = new File(vm, "logcat.txt");
+    if (proc.isAlive()) {
+      Process p = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-d", "-b", "all")
+          .redirectErrorStream(true).redirectOutput(log).start();
+      if (!p.waitFor(60, TimeUnit.SECONDS)) p.destroy();
+    }
+    String focus = attach("/system/bin/dumpsys", "window", "displays");
+    for (String l : focus.split("\n")) {
+      if (l.contains("mCurrentFocus") || l.contains("mFocusedApp")) main.line("  [INFO] " + l.trim());
+    }
+    List<String> picked = new ArrayList<>();
+    if (log.isFile()) {
+      String[] keys = {"am_crash", "am_anr", "ANR in", "FATAL", "Fatal signal", "FatalError", "has died",
+        " F DEBUG", "Displayed ", "wm_on_resume_called", "boot_progress_", "beginning of crash"};
+      try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(log),
+          StandardCharsets.UTF_8))) {
+        for (String l; (l = r.readLine()) != null; ) {
+          for (String k : keys) {
+            if (l.contains(k)) {
+              picked.add(l.length() > 300 ? l.substring(0, 300) : l);
+              break;
+            }
+          }
+        }
+      }
+      main.line("  [INFO] the guest's log: " + log.length() + " bytes; " + picked.size() + " lines of note"
+          + (picked.size() > 120 ? " (the last 120)" : "") + ":");
+      for (int i = Math.max(0, picked.size() - 120); i < picked.size(); i++) main.line("    " + picked.get(i));
+      main.line("  " + main.saveFileToDownloads(log, "multios-full-logcat.txt", "text/plain"));
+    }
+    File png = new File(files, "full-vm.png");
+    display.saveLast(png);
+    main.line(String.format(Locale.ROOT, "  [INFO] frames shown: %d (%.1f a second); the last one %.1f%% lit (files/full-vm.png)",
+        display.frames(), display.fps(), 100 * display.litFraction()));
+    if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-vm.png", "image/png"));
+    main.line("  the VM keeps running: use it in the window; \"Stop VM\" powers it off");
+  }
+
+  /** Google's zip, resumable, checked against its SHA-1. */
+  private void download(String name, String sha1, File dest) throws Exception {
+    File part = new File(vm, name + ".part");
+    for (int attempt = 1; ; attempt++) {
+      long have = part.length();
+      main.line("  downloading " + BASE + name + (have > 0 ? " (resuming at " + have / (1 << 20) + " MB)" : ""));
+      HttpURLConnection c = (HttpURLConnection) new URL(BASE + name).openConnection();
+      c.setConnectTimeout(30_000);
+      c.setReadTimeout(60_000);
+      if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
+      try {
+        int code = c.getResponseCode();
+        if (code == 200) have = 0;
+        else if (code != 206) throw new IOException("HTTP " + code);
+        long total = have + c.getContentLengthLong();
+        try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(part, have > 0)) {
+          byte[] buf = new byte[1 << 16];
+          long got = have, next = 0;
+          for (int n; (n = in.read(buf)) > 0; ) {
+            if (stopping) throw new IOException("stopped");
+            o.write(buf, 0, n);
+            got += n;
+            if (got >= next) {
+              main.line(String.format(Locale.ROOT, "    %d of %d MB", got >> 20, total >> 20));
+              next = got + total / 10;
+            }
+          }
+        }
+        break;
+      } catch (IOException e) {
+        if (stopping || attempt >= 5) throw e;
+        main.line("    " + e + "; again in 5 s");
+        SystemClock.sleep(5000);
+      } finally {
+        c.disconnect();
+      }
+    }
+    main.line("  checking its SHA-1");
+    String got = hex(sha1(part));
+    if (!got.equals(sha1)) {
+      part.delete();
+      throw new IOException(name + ": SHA-1 " + got + ", expected " + sha1 + " (deleted; try again)");
+    }
+    if (!part.renameTo(dest)) throw new IOException("cannot rename " + part);
+    main.line("  [PASS] downloaded and checked: " + dest);
+  }
+
+  /** A process that joins the VM; its output, "" on failure or after 20 s. */
+  private String attach(String... cmd) {
+    String[] c = new String[cmd.length + 4];
+    c[0] = mosRun;
+    c[1] = "-a";
+    c[2] = "-r";
+    c[3] = tree.getPath();
+    System.arraycopy(cmd, 0, c, 4, cmd.length);
+    try {
+      Process p = new ProcessBuilder(c).redirectErrorStream(true).start();
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      Thread t = new Thread(() -> {
+        try {
+          Main.copy(p.getInputStream(), out);
+        } catch (IOException ignored) {
+        }
+      });
+      t.start();
+      if (!p.waitFor(20, TimeUnit.SECONDS)) {
+        p.destroy();
+        return "";
+      }
+      t.join(2000);
+      return out.toString("UTF-8");
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
+  private int stream(ProcessBuilder pb, String indent) throws Exception {
+    Process p = pb.redirectErrorStream(true).start();
+    try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+      for (String s; (s = r.readLine()) != null; ) main.line(indent + s);
+    }
+    return p.waitFor();
+  }
+
+  private static byte[] readFile(File f) throws IOException {
+    try (InputStream in = new FileInputStream(f)) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      Main.copy(in, out);
+      return out.toByteArray();
+    }
+  }
+
+  private static byte[] sha1(byte[] b) throws Exception {
+    return MessageDigest.getInstance("SHA-1").digest(b);
+  }
+
+  private static byte[] sha1(File f) throws Exception {
+    MessageDigest md = MessageDigest.getInstance("SHA-1");
+    try (InputStream in = new FileInputStream(f)) {
+      byte[] buf = new byte[1 << 20];
+      for (int n; (n = in.read(buf)) > 0; ) md.update(buf, 0, n);
+    }
+    return md.digest();
+  }
+
+  private static String hex(byte[] b) {
+    StringBuilder s = new StringBuilder();
+    for (byte x : b) s.append(String.format(Locale.ROOT, "%02x", x & 0xff));
+    return s.toString();
+  }
+}

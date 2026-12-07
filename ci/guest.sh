@@ -7,7 +7,11 @@
 # emulator's composer and gralloc, with the HAL libraries they load), their
 # libraries, the guest's dynamic linker and its selinuxfs view; M4: the
 # image's own kernel identity (version, configuration) for the VM.
-# Output: build/guest-<arch>.tar.gz (symlinks preserved).
+# Output: build/guest-<arch>.tar.gz (symlinks preserved), and
+# build/overlay-<arch>.tar.gz: what mkguest writes after staging the full
+# tree, for the phone to unpack over the tree it stages itself from the same
+# zip (tools/unpack.c). The check at the end stages it that way here and
+# compares the two trees.
 #
 #   ci/guest.sh x86_64|arm64 [WORKDIR]
 set -euo pipefail
@@ -28,7 +32,9 @@ fi
 img_dir=$(unzip -Z1 "$work/$zip" | grep '/system.img$')
 kernel=$(unzip -Z1 "$work/$zip" | grep '/kernel-ranchu$')
 unzip -o -q "$work/$zip" "$img_dir" "$kernel" -d "$work"
+rm -rf "$work/full"
 python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" --kernel "$work/$kernel" \
+  --overlay "build/overlay-$arch.tar.gz" \
   --only /system/bin/toybox /system/bin/sh /system/bin/getprop \
          /apex/com.android.runtime/bin/linkerconfig \
          /system/bin/servicemanager /system/bin/service /system/lib64/libbinder_ndk.so \
@@ -48,4 +54,22 @@ python3 -I tools/mkguest.py "$work/$img_dir" "$work/full" --kernel "$work/$kerne
   --out "$work/mini"
 rm -f "$work/$img_dir" "$work/$kernel"
 tar -C "$work/mini" -czf "build/guest-$arch.tar.gz" .
-ls -la "build/guest-$arch.tar.gz"
+ls -la "build/guest-$arch.tar.gz" "build/overlay-$arch.tar.gz"
+
+# The phone's tree: mos-unpack on Google's zip, the overlay on top. It must be
+# mkguest's: the same paths, types, modes (setuid and setgid aside: debugfs
+# run as root drops them with its chown) and symlink targets, and the same
+# contents.
+[ -e /usr/include/zlib.h ] || sudo apt-get install -y -q zlib1g-dev
+cc -O2 -Wall -Wextra -Werror -o "$work/mos-unpack" tools/unpack.c -lz
+rm -rf "$work/unpacked" "$work/unpacked.work"
+"$work/mos-unpack" "$work/$zip" "$work/unpacked"
+tar -C "$work/unpacked" -xzf "build/overlay-$arch.tar.gz"
+listing() { (cd "$1" && find . -printf '%y %m %p %l\n' | sed -E 's/^(.) [0-7]?([0-7]{3}) /\1 \2 /' | LC_ALL=C sort); }
+contents() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha1sum); }
+if ! diff <(listing "$work/full") <(listing "$work/unpacked") || ! diff <(contents "$work/full") <(contents "$work/unpacked"); then
+  echo "mos-unpack and the overlay don't make mkguest's tree" >&2
+  exit 1
+fi
+echo "mos-unpack + overlay = mkguest's tree: $(listing "$work/full" | wc -l) paths"
+rm -rf "$work/unpacked"

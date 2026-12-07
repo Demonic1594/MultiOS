@@ -41,6 +41,11 @@ to `sys.boot_completed` on the development machine and the framework draws
 its first window. Step 3: user 0 unlocks (binder's security context for
 keystore2), apps start and find their data (the VM's bind mounts), and the
 full image reaches the Launcher3 home screen on the development machine.
+Step 4 (built; first phone run next): the test app's "Full VM" button
+downloads Google's Android 12 image (635 MB, once), unpacks it on the phone
+(`mos-unpack`) with mkguest's VM configuration on top, and boots it in the
+app's window. A tree staged that way boots to the home screen on the
+development machine.
 
 ## Run the tests on your phone (no PC needed)
 

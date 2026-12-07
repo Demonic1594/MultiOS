@@ -124,8 +124,8 @@ static const int trapped[] = {
 };
 // Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
 // namespace, prctl's capability options, getsockopt's SO_PEERCRED and
-// SO_PEERSEC, socket(PF_KEY), and timerfd_create and timer_create on the
-// alarm clocks.
+// SO_PEERSEC, socket(PF_KEY) and socket(AF_NETLINK), and timerfd_create and
+// timer_create on the alarm clocks.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
 // Paths that stay on the host: the kernel's views, which the guest shares,
@@ -391,7 +391,10 @@ RT_NOSSP static const char *proc_init(const char *rest, char *buf, size_t cap) {
 // with the table filled by the guest's own mount calls (mount_call). It
 // applies to the absolute paths the guest names, not to a relative path from
 // outside a target, nor where the kernel's walk goes through a symlink or
-// "..". 0, or -1 if it would not fit in cap.
+// "..". A mount whose source and target nest (init's /linkerconfig/bootstrap
+// on /linkerconfig) is applied once and ends the walk: its source is the
+// directory under the mount, which the mount itself no longer covers.
+// 0, or -1 if it would not fit in cap.
 #define BIND_HOPS 8
 RT_NOSSP static int bind_path(char *s, size_t cap) {
   char src[RT_BIND_PATH];
@@ -399,10 +402,12 @@ RT_NOSSP static int bind_path(char *s, size_t cap) {
     size_t t = rt_vm_bound(s, src, sizeof src);
     if (!t) return 0;
     size_t k = slen(src), n = slen(s);
+    int nested = k > t ? mequal(src, s, t) && src[t] == '/' : k < t && mequal(src, s, k) && s[k] == '/';
     if (k + (n - t) + 1 > cap) return -1;
     if (k < t) mmove_down(s + k, s + t, n - t + 1);
     else for (size_t i = n - t + 1; i--;) s[k + i] = s[t + i];
     mcopy(s, src, k);
+    if (nested) return 0;
   }
   return 0;
 }
@@ -950,7 +955,21 @@ RT_NOSSP static long input_open(const char *m, long flags, char *b);
 
 // open/openat/creat: the emulated files first, then the mapped path. A
 // non-root guest process owns what it creates (owner.c).
+// The tree's APEXes are activated before a boot: staging flattens each into
+// /apex/<name> and writes /apex/apex-info-list.xml (mkguest, mos-unpack), as
+// apexd would. init's second stage, with ro.apex.updatable false, activates
+// flattened APEXes itself: it looks for APEX directories in /system/apex,
+// finds the APEX files instead, and writes an empty list over the staged one.
+// linkerconfig, run next, then counts no APEX as the system's, so none
+// exports its public libraries (libnativeloader then can't find the ART
+// namespace and zygote aborts). Writes to the list go to a VM file instead,
+// and readers keep the staged list.
+static const char apex_list[] = "/apex/apex-info-list.xml";
+RT_NOSSP static int is_apex_list(const char *p) { return p && p[0] == '/' && seq(strip_lead(p), apex_list); }
+
 RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode, char *b) {
+  if (is_apex_list(path) && ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))))
+    path = "/.mos/apex-info-list.xml";
   int ctx = binder_ctx(path);
   if (ctx >= 0) return rt_binder_open(ctx, flags);
   if (is_pipe_dev(path)) return pipe_open(flags, b);
@@ -1133,9 +1152,41 @@ RT_NOSSP static long input_open(const char *m, long flags, char *b) {
 // it is in the guest tree. Otherwise, if too long for sun_path, through its
 // directory's fd (/proc/self/fd/N/name). The socket file a non-root process
 // binds is its own.
+// Netlink families an app's SELinux domain closes (docs/results/M4.md, 2a).
+// The VM has no device hotplug (ueventd is a stand-in, its coldboot done at
+// boot), so a uevent socket never gets a message, as gVisor's never does
+// (pkg/sentry/socket/netlink/uevent): where the app may not open one, a
+// route netlink socket stands in, which an app may open and which gets
+// nothing it didn't ask for. vold and netd stop without one. And a route
+// socket may not join multicast groups: its bind, refused, binds it without
+// them. The VM's links and addresses are the app's and don't change while
+// it runs, so nothing is lost yet; the events come with the VM's own
+// network (M5). Where the host allows both (a shell, CI), they are the
+// kernel's.
+#define NETLINK_ROUTE_ 0
+#define NETLINK_KOBJECT_UEVENT_ 15
+RT_NOSSP static long netlink_socket(const long a[6]) {
+  long r = rt_syscall(__NR_socket, a[0], a[1], a[2], 0, 0, 0);
+  if ((r == -EACCES || r == -EPERM) && a[2] == NETLINK_KOBJECT_UEVENT_)
+    r = rt_syscall(__NR_socket, AF_NETLINK, a[1], NETLINK_ROUTE_, 0, 0, 0);
+  return r;
+}
+#define SOCKADDR_NL_LEN 12  // family, pad, pid, groups
+RT_NOSSP static long netlink_bind(const long a[6], char *b) {
+  long r = rt_syscall(__NR_bind, a[0], a[1], a[2], 0, 0, 0);
+  uint32_t groups;
+  if ((r != -EACCES && r != -EPERM) || a[2] < SOCKADDR_NL_LEN) return r;
+  mcopy(&groups, (const char *)a[1] + 8, 4);
+  if (!groups) return r;
+  mcopy(b, (const void *)a[1], SOCKADDR_NL_LEN);
+  b[8] = b[9] = b[10] = b[11] = 0;
+  return rt_syscall(__NR_bind, a[0], (long)b, SOCKADDR_NL_LEN, 0, 0, 0);
+}
+
 RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2) {
   const struct sockaddr_un *su = (const struct sockaddr_un *)a[1];
   long len = a[2], off = (long)offsetof(struct sockaddr_un, sun_path);
+  if (su && len >= 2 && su->sun_family == AF_NETLINK && nr == __NR_bind) return netlink_bind(a, b1);
   // The VM has no vsock (the host's would reach the host's hypervisor
   // services). The emulator's pipe library tries it first, then opens the
   // pipe device; ENODEV is what a kernel without a vsock transport says.
@@ -1310,8 +1361,12 @@ RT_NOSSP static long guest_filter(long nr, long a[6]) {
 // data directory, and the /data_mirror views installd uses; /mnt/user/0 on
 // /storage). They go in the VM's table (bind_path), as the kernel's mount
 // table would hold them: a boot starts without any. A bind of a directory
-// on one inside it, or the reverse (init's /linkerconfig/bootstrap on
-// /linkerconfig), stays a no-op: the table has no view of what a mount hides.
+// on one inside it, or the reverse, goes in too: init binds
+// /linkerconfig/bootstrap on /linkerconfig in early-init, and the programs it
+// starts before the APEXes are up (keystore2 at late-fs) link with that
+// config. Its source is the tree's own directory, not a view through the
+// mount it replaces (init's default namespace binds /linkerconfig/default
+// on /linkerconfig). A bind of a directory on itself stays a no-op.
 #define MS_REMOUNT_ 32
 #define MS_BIND_ 4096
 // A clean guest path ("/a/b") in the tree: not /dev, /proc or /sys, no "//",
@@ -1338,10 +1393,15 @@ RT_NOSSP static long target_stat(const char *target, char *b1) {
 
 RT_NOSSP static long mount_call(const long a[6], char *b1, char *b2) {
   const char *src = (const char *)a[0], *dst = (const char *)a[1];
-  if ((a[3] & MS_BIND_) && !(a[3] & MS_REMOUNT_) && bind_able(src) && bind_able(dst) &&
-      !has_prefix(src, dst) && !has_prefix(dst, src)) {
+  if ((a[3] & MS_BIND_) && !(a[3] & MS_REMOUNT_) && bind_able(src) && bind_able(dst) && !seq(src, dst)) {
     struct stat ss, ds;
-    const char *ms = map_path(src, b1, BUFSZ, 1), *md = map_path(dst, b2, BUFSZ, 1);
+    size_t n = slen(src);
+    const char *ms = b1, *md = map_path(dst, b2, BUFSZ, 1);
+    if (!has_prefix(src, dst) && !has_prefix(dst, src)) ms = map_path(src, b1, BUFSZ, 1);
+    else if (G.root_len + n + 1 <= BUFSZ) {  // nested: the tree's own directory
+      mcopy(b1, G.root, G.root_len);
+      mcopy(b1 + G.root_len, src, n + 1);
+    } else ms = NULL;
     if (!ms || !md) return -ENAMETOOLONG;
     long r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)ms, (long)&ss, 0, 0, 0);
     if (!r) r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)md, (long)&ds, 0, 0, 0);
@@ -1431,13 +1491,15 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       break;
     case __NR_uname:
       return uname_call(a, b1);
-    // socket(PF_KEY), the only one trapped: netd opens one and closes it at
-    // once, only to wait for the kernel's synchronize_rcu() when it swaps
-    // its traffic statistics maps (an app may not open one). The VM's bpf
-    // programs never run (bpf.c), so there is nothing to wait for: a socket
-    // that does nothing stands in.
+    // socket(PF_KEY): netd opens one and closes it at once, only to wait for
+    // the kernel's synchronize_rcu() when it swaps its traffic statistics
+    // maps (an app may not open one). The VM's bpf programs never run
+    // (bpf.c), so there is nothing to wait for: a socket that does nothing
+    // stands in. socket(AF_NETLINK): netlink_socket.
     case __NR_socket:
-      return rt_syscall(__NR_socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, 0, 0, 0);
+      if (a[0] == AF_KEY)
+        return rt_syscall(__NR_socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, 0, 0, 0);
+      return netlink_socket(a);
     // timerfd_create and timer_create on an alarm clock, the only ones
     // trapped: AlarmManager (system_server, which has CAP_WAKE_ALARM) arms its
     // alarms on timerfds, Bluetooth (CAP_WAKE_ALARM too) on a POSIX timer. They
@@ -1875,10 +1937,11 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(2));
   JEQ(SO_PEERCRED, TO_CHECK, 0);
   JEQ(SO_PEERSEC, TO_CHECK, TO_ALLOW);
-  // socket(): PF_KEY (see dispatch).
-  JEQ(__NR_socket, 0, 2);
+  // socket(): PF_KEY and netlink (see dispatch).
+  JEQ(__NR_socket, 0, 3);
   LD(ARG_LO(0));
-  JEQ(AF_KEY, TO_CHECK, TO_ALLOW);
+  JEQ(AF_KEY, TO_CHECK, 0);
+  JEQ(AF_NETLINK, TO_CHECK, TO_ALLOW);
   // timerfd_create(): the alarm clocks (see dispatch).
   JEQ(__NR_timerfd_create, 0, 3);
   LD(ARG_LO(0));

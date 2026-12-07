@@ -205,6 +205,20 @@ same "a bind mount shows its source at the target until umount (as init's /data/
       mount -o bind $t/bs $t/bd && cat $t/bd/f && umount $t/bd && ls $t/bd | wc -l; rm -rf $t/bs $t/bd' 2>&1 |
      tr -s ' \n' '  ')" \
   "hi 0 "
+# init binds /linkerconfig/bootstrap on /linkerconfig in early-init: the VM's
+# programs link with the config that init's linkerconfig made from the tree.
+same "init's /linkerconfig/bootstrap on /linkerconfig: the VM links with the config init made" \
+  "$(vm /system/bin/md5sum /linkerconfig/ld.config.txt | cut -d' ' -f1)" \
+  "$(md5sum <"$G/linkerconfig/bootstrap/ld.config.txt" 2>&1 | cut -d' ' -f1)"
+# For flattened APEXes init writes /apex/apex-info-list.xml from the APEX
+# directories in /system/apex, which the tree doesn't have (staging flattens
+# them into /apex); the runtime keeps the staged list, so linkerconfig counts
+# the system's APEXes and they export their public libraries (i18n's here;
+# in the full tree ART's too, which libnativeloader needs for zygote).
+same "init kept the staged APEX list (/apex/apex-info-list.xml: one entry per APEX)" \
+  "$(vm /system/bin/grep -c '<apex-info ' /apex/apex-info-list.xml)" "$(ls -d "$G"/apex/*/ | wc -l | tr -d ' ')"
+check "...so the system's APEXes export their public libraries (namespace.com_android_i18n.visible)" \
+  "$(cat "$G/linkerconfig/bootstrap/ld.config.txt" 2>&1)" -F "namespace.com_android_i18n.visible = true"
 log=$(cat "$G/.mos/kmsg" 2>&1)
 gone=$(printf '%s\n' "$log" | sed -n "s/.*Service 'apexd-bootstrap' (pid \([0-9]*\)) exited.*/\1/p" | head -1)
 if [ -n "$gone" ] && [ ! -e "$G/sys/fs/cgroup/uid_0/pid_$gone" ] &&

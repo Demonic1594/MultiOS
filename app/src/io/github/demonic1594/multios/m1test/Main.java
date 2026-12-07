@@ -49,6 +49,9 @@ import java.util.Locale;
  * by CI through run-as, with files/test-done holding the exit status: 0 if
  * every test passed) and Download/multios-app-out.txt. The last frame the
  * window drew goes to files/display.png.
+ *
+ * <p>"Full VM" boots the whole Android 12 image instead ({@link FullVm}),
+ * fetched from Google and staged on the phone the first time.
  */
 public class Main extends Activity {
   private static final String TAG = "MultiOS";
@@ -61,6 +64,8 @@ public class Main extends Activity {
   private VmDisplay display;
   private final StringBuilder output = new StringBuilder();
   private volatile boolean running;
+  private FullVm fullVm;
+  private Button full;
 
   @Override
   protected void onCreate(Bundle state) {
@@ -76,8 +81,12 @@ public class Main extends Activity {
     Button share = new Button(this);
     share.setText("Share");
     share.setOnClickListener(v -> share());
+    full = new Button(this);
+    full.setText("Full VM");
+    full.setOnClickListener(v -> fullVm());
     buttons.addView(again);
     buttons.addView(share);
+    buttons.addView(full);
 
     text = new TextView(this);
     text.setTypeface(Typeface.MONOSPACE);
@@ -95,7 +104,58 @@ public class Main extends Activity {
     root.addView(display, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     setContentView(root);
+    fullVm = new FullVm(this, display, getFilesDir(), getApplicationInfo().nativeLibraryDir);
     start();
+  }
+
+  @Override
+  protected void onDestroy() {
+    fullVm.stop();
+    super.onDestroy();
+  }
+
+  /** Boot the full image (once the tests are done), or power it off. */
+  private void fullVm() {
+    if (fullVm.running()) {
+      fullVm.stop();
+      line("(the full VM is powered off)");
+      full.setText("Full VM");
+      return;
+    }
+    if (running) {
+      line("(the tests are still running: \"Full VM\" once they are done)");
+      return;
+    }
+    running = true;
+    synchronized (output) {
+      output.setLength(0);
+    }
+    text.setText("");
+    full.setText("Stop VM");
+    new Thread(() -> {
+      try {
+        fullVm.run();
+      } catch (Throwable t) {
+        line("ERROR: " + t);
+        Log.e(TAG, "full VM failed", t);
+      } finally {
+        running = false;
+        String all;
+        synchronized (output) {
+          all = output.toString();
+        }
+        try {
+          writeText(new File(getFilesDir(), "full-vm-out.txt"), all);
+        } catch (IOException ignored) {
+        }
+        line(saveToDownloads(all));
+        runOnUiThread(() -> full.setText(fullVm.running() ? "Stop VM" : "Full VM"));
+      }
+    }, "multios-full-vm").start();
+  }
+
+  void showDisplay() {
+    runOnUiThread(() -> display.setVisibility(View.VISIBLE));
   }
 
   private void start() {
@@ -117,7 +177,7 @@ public class Main extends Activity {
     }, "multios-test").start();
   }
 
-  private void line(String s) {
+  void line(String s) {
     Log.i(TAG, s);
     synchronized (output) {
       output.append(s).append('\n');
@@ -221,7 +281,7 @@ public class Main extends Activity {
   }
 
   /** Run a helper program; throw with its output if it fails. */
-  private static void exec(String... cmd) throws Exception {
+  static void exec(String... cmd) throws Exception {
     Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     copy(p.getInputStream(), out);
@@ -249,6 +309,32 @@ public class Main extends Activity {
     }
   }
 
+  /** A file of ours copied to Download (name, MIME type); a line saying how it went. */
+  String saveFileToDownloads(File f, String name, String mime) {
+    try {
+      ContentValues v = new ContentValues();
+      v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+      v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+      v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+      if (uri == null) return "(could not save " + name + " to Download)";
+      try (OutputStream o = getContentResolver().openOutputStream(uri); InputStream in = new FileInputStream(f)) {
+        copy(in, o);
+      }
+      return "(" + name + " is in Download/)";
+    } catch (Exception e) {
+      return "(could not save " + name + " to Download: " + e + ")";
+    }
+  }
+
+  static byte[] readAsset(android.content.Context c, String name) throws IOException {
+    try (InputStream in = c.getAssets().open(name)) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      copy(in, out);
+      return out.toByteArray();
+    }
+  }
+
   private void share() {
     String s;
     synchronized (output) {
@@ -267,12 +353,12 @@ public class Main extends Activity {
     }
   }
 
-  private static void copy(InputStream in, OutputStream out) throws IOException {
+  static void copy(InputStream in, OutputStream out) throws IOException {
     byte[] buf = new byte[1 << 16];
     for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
   }
 
-  private static String readText(File f) {
+  static String readText(File f) {
     try (InputStream in = new FileInputStream(f)) {
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       copy(in, out);
@@ -282,7 +368,7 @@ public class Main extends Activity {
     }
   }
 
-  private static void writeText(File f, String s) throws IOException {
+  static void writeText(File f, String s) throws IOException {
     try (OutputStream out = new FileOutputStream(f)) {
       out.write(s.getBytes(StandardCharsets.UTF_8));
     }

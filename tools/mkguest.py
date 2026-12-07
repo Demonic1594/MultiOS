@@ -9,6 +9,8 @@ rewrites absolute symlinks as relative ones so they resolve inside the guest
 root instead of on the host.
 
   mkguest.py IMAGE STAGING                       # full tree
+  mkguest.py IMAGE STAGING --overlay OVERLAY.tar.gz   # full tree, and what
+      # the steps after staging wrote (for tools/unpack.c's trees)
   mkguest.py IMAGE STAGING --only /system/bin/toybox --out MINI
       # MINI = just those programs, their interpreter and every library they
       # need (DT_NEEDED closure, searched as the guest's linker namespaces
@@ -16,9 +18,9 @@ root instead of on the host.
       # only what the minimal tree's programs read
 
 Both also get /sys/fs/selinux: the guest's selinuxfs view (make_selinuxfs),
-stand-ins for the boot daemons whose work is done here or by the runtime, or
-that need what apps can't have (ueventd, apexd, bpfloader: install_standins;
-a minimal tree also gets MINIMAL_STANDINS for what it leaves out),
+stand-ins for the boot daemons whose work is done here or by the runtime
+(ueventd, apexd: install_standins; a minimal tree also gets MINIMAL_STANDINS
+for what it leaves out, and bpfloader's),
 the VM's kernel command line (.mos/proc/cmdline), with --kernel the VM's
 kernel identity (write_kernel: .mos/proc/version, config.gz, uname), the VM's configuration
 (vm_config: fstab, properties, low memory killer parameters) and, for guest
@@ -37,6 +39,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -305,6 +308,47 @@ def relativize_symlinks(root):
     return n
 
 
+# ---- overlay ----------------------------------------------------------------
+# The phone stages a tree itself (tools/unpack.c, from Google's zip) and gets
+# the rest from mkguest: what the steps after staging write (selinuxfs view,
+# stand-ins, kernel identity, VM configuration, properties), as a tar.gz to
+# unpack over it. ci/guest.sh checks the two trees agree.
+def tree_state(root):
+    """Each path under root -> what a later step's write would change."""
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for name in dirs + files:
+            p = os.path.join(d, name)
+            st = os.lstat(p)
+            kind = stat.S_IFMT(st.st_mode)
+            if stat.S_ISDIR(st.st_mode):  # a directory changes with its entries; only a new one or a new mode counts
+                out[os.path.relpath(p, root)] = (kind, stat.S_IMODE(st.st_mode))
+            else:
+                out[os.path.relpath(p, root)] = (kind, stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns,
+                                                 os.readlink(p) if stat.S_ISLNK(st.st_mode) else None)
+    return out
+
+
+def write_overlay(root, before, dest):
+    after = tree_state(root)
+    gone = sorted(set(before) - set(after))
+    if gone:
+        raise SystemExit("--overlay: a step removed " + ", ".join(gone[:5]) + " (an overlay can't)")
+    changed = sorted(p for p in after if before.get(p) != after[p])
+    with tarfile.open(dest, "w:gz") as tar:
+        for rel in changed:
+            path = os.path.join(root, rel)
+            info = tar.gettarinfo(path, "./" + rel)
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            if info.isfile():
+                with open(path, "rb") as f:
+                    tar.addfile(info, f)
+            else:
+                tar.addfile(info)
+    return len(changed)
+
+
 # ---- minimal closure --------------------------------------------------------
 def guest_resolve(root, gpath, chain):
     """Resolve gpath inside root, following symlinks; record every hop in chain."""
@@ -504,11 +548,15 @@ case "$1" in
 esac
 exit 0
 """,
+}
+
+# The minimal tree's bpfloader: a stand-in, as the tree has no netd for its
+# maps. The full tree runs Google's bpfloader, on the runtime's bpf maps
+# (docs/M4.md, step 2b), and netd stops without them.
+MINIMAL_BPFLOADER = {
     "/system/bin/bpfloader": """#!/system/bin/sh
-# MultiOS stand-in for bpfloader: an app may not load eBPF programs (the bpf
-# system call), and init reboots the device if bpfloader fails. It reports
-# what init and netd wait for; nothing is loaded, so traffic accounting and
-# the firewall bpfloader feeds aren't there.
+# MultiOS stand-in for bpfloader in a minimal tree, which has no netd to use
+# its maps. It reports what init waits for; nothing is loaded.
 setprop bpf.progs_loaded 1
 exit 0
 """,
@@ -946,10 +994,15 @@ def main():
     ap.add_argument("--only", nargs="*", default=[], help="guest programs for a minimal tree")
     ap.add_argument("--out", help="where to write the minimal tree (with --only)")
     ap.add_argument("--kernel", help="the image's kernel (kernel-ranchu): the VM's kernel identity")
+    ap.add_argument("--overlay", help="also write what the steps after staging wrote, as a tar.gz "
+                    "(needs a new staging directory)")
     a = ap.parse_args()
 
     root = os.path.abspath(a.staging)
-    if not os.path.isdir(os.path.join(root, "system", "bin")):
+    staged = not os.path.isdir(os.path.join(root, "system", "bin"))
+    if a.overlay and not staged:
+        raise SystemExit("--overlay needs a new staging directory: " + root + " is staged already")
+    if staged:
         os.makedirs(root, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=os.path.dirname(root)) as tmp:
             parts = extract_partitions(a.image, tmp)
@@ -970,6 +1023,7 @@ def main():
                 os.unlink(img)
             print("apexes:", ", ".join(flatten_apexes(root, tmp)))
         print("relative symlinks:", relativize_symlinks(root))
+    before = tree_state(root) if a.overlay else None
     print("selinuxfs classes:", make_selinuxfs(root))
     print("stand-ins:", ", ".join(install_standins(root)))
     print("kernel command line:", write_cmdline(root))
@@ -977,6 +1031,8 @@ def main():
         print("kernel:", write_kernel(root, a.kernel))
     print("VM configuration:", ", ".join(vm_config(root)))
     print("build properties before a boot:", write_props(root, root))
+    if a.overlay:
+        print("overlay:", write_overlay(root, before, a.overlay), "paths ->", a.overlay)
 
     if a.only:
         if not a.out:
@@ -994,7 +1050,7 @@ def main():
         for name in sorted(os.listdir(root)):
             if os.path.islink(os.path.join(root, name)) and not os.path.lexists(os.path.join(out, name)):
                 os.symlink(os.readlink(os.path.join(root, name)), os.path.join(out, name))
-        install_standins(out, {g: t for g, t in MINIMAL_STANDINS.items() if g not in files})
+        install_standins(out, {**{g: t for g, t in MINIMAL_STANDINS.items() if g not in files}, **MINIMAL_BPFLOADER})
         for g, keep in MINIMAL_SLIM.items():
             if g in files:
                 slim_zip(os.path.join(root, g.lstrip("/")), os.path.join(out, g.lstrip("/")), keep)
