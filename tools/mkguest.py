@@ -545,11 +545,17 @@ def install_standins(root, standins=STANDINS):
 def write_cmdline(root):
     """The VM's kernel command line (the runtime shows it as /proc/cmdline):
     the hardware the vendor partition is for, from its init.<hardware>.rc,
-    so init loads that rc file and the vendor's HALs by name."""
+    so init loads that rc file and the vendor's HALs by name; and, for an
+    emulator image, androidboot.qemu=1, as the emulator boots it (its HALs
+    read ro.boot.qemu: without it the RIL takes the Cuttlefish modem path
+    and retries a vsock connection with no pause, about 19,000 times a
+    second, which floods the log)."""
     hw = sorted(f[len("init."):-len(".rc")] for f in os.listdir(os.path.join(root, "vendor/etc/init/hw"))
                 if f.startswith("init.") and f.endswith(".rc")) if os.path.isdir(
         os.path.join(root, "vendor/etc/init/hw")) else []
     line = " ".join(f"androidboot.hardware={h}" for h in hw[:1])
+    if hw[:1] == ["ranchu"]:
+        line += " androidboot.qemu=1"
     d = os.path.join(root, ".mos/proc")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "cmdline"), "w") as f:

@@ -493,6 +493,8 @@ RT_NOSSP static long sysctl_open(const char *path, long flags, long mode, char *
   if (!path || path[0] != '/') return -ENOSYS;
   const char *p = strip_lead(path);
   if (!mequal(p, "/proc/sys/", 10) || !p[10] || (flags & O_DIRECTORY)) return -ENOSYS;
+  for (size_t i = 0; i < sizeof vm_kernel_files / sizeof *vm_kernel_files; i++)
+    if (seq(p, vm_kernel_files[i].path)) return -ENOSYS;  // the VM's kernel: map_path
   const char *rest = p + 10;
   static const char dir[] = "/.mos/sysctl";
   size_t n = slen(rest);
@@ -1188,6 +1190,10 @@ RT_NOSSP static long peer_opt(const long a[6]) {
       rt_vm_peer_cred(c->pid, &u, &g);
       c->uid = u;
       c->gid = g;
+      // init's pid is 1: its property service takes a set from pid 1 as
+      // init's own (its restorecon thread reports "done" that way; any other
+      // pid queues the restorecon again, forever).
+      c->pid = (pid_t)rt_guest_pid(c->pid);
     }
   }
   return r;
