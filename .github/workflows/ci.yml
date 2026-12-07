@@ -44,8 +44,8 @@ jobs:
         run: sh tests/m2.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
       - name: M2b guest init test on x86_64 Linux
         run: sh tests/m2b.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
-      - name: M5 shared tree test on x86_64 Linux
-        run: sh tests/m5.sh build/mos-run-host build/guest
+      - name: M5 shared tree and socket names test on x86_64 Linux
+        run: sh tests/m5.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
       - uses: actions/cache@v4
         with:
           path: build/android-sdk
@@ -150,8 +150,8 @@ jobs:
         run: sh tests/m2.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
       - name: M2b guest init test on ARM64 Linux
         run: sh tests/m2b.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
-      - name: M5 shared tree test on ARM64 Linux
-        run: sh tests/m5.sh build/mos-run-arm64 build/guest
+      - name: M5 shared tree and socket names test on ARM64 Linux
+        run: sh tests/m5.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
       - uses: actions/upload-artifact@v4
         with:
           name: guest-arm64

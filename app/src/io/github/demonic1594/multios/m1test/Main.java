@@ -233,7 +233,7 @@ public class Main extends Activity {
       {"m2b.sh", "", "m2b.sh", mosRun, guest.getPath(), bindertest.getPath()},
       {"m2b.sh with the renderer (mos-render)", mosRender, "m2b.sh", mosRun, guest.getPath(),
         bindertest.getPath()},
-      {"m5.sh", "", "m5.sh", mosRun, guest.getPath()},
+      {"m5.sh", "", "m5.sh", mosRun, guest.getPath(), bindertest.getPath()},
     };
     for (String[] t : tests) {
       String[] cmd = new String[t.length - 1];

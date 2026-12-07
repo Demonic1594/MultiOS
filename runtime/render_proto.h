@@ -21,6 +21,15 @@ enum {
   RENDER_REFCOUNT = 3,  // "refcount": a color buffer's handle, freed when this closes
 };
 
+// The goldfish address space device's blocks (runtime/asdev.c): a block's
+// physical address is RENDER_AS_PHYS_BASE plus its offset in the memfd of
+// the device's open that holds it, and each open's blocks start at the
+// memfd's inode number shifted left by RENDER_AS_OPEN_SHIFT (1 GB each). The
+// renderer finds the block of an address by the inode and the offset in the
+// maps of the guest process that sent it.
+#define RENDER_AS_PHYS_BASE 0x400000000ull
+#define RENDER_AS_OPEN_SHIFT 30
+
 struct render_hello {
   uint32_t service;  // RENDER_*
   int32_t pid;       // the guest process (the host's pid)

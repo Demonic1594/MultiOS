@@ -27,7 +27,7 @@ tests() {
   MOS_RENDER=$PWD/mos-render sh m2b.sh ./mos-run ./guest ./mos-bindertest
   m2br=$?
   echo
-  sh m5.sh ./mos-run ./guest
+  sh m5.sh ./mos-run ./guest ./mos-bindertest
   m5=$?
   echo
   echo "M1 exit status $m1, M2 exit status $m2, M2b exit status $m2b, with the renderer $m2br, M5 exit status $m5"

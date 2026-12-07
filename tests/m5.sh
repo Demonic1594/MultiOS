@@ -6,20 +6,23 @@
 # on a device's read-only mounts (EROFS, and EXDEV for a hard link out of
 # them), whichever way the path gets there (a relative path from /, the
 # VM's own /bin link, a symlink a guest made); the VMs' own writes stay in
-# their own roots.
+# their own roots. Abstract unix socket names are each VM's own: a name one
+# VM holds binds in the other (mos-bindertest abstract, tests/bindertest.c).
 #
-#   sh tests/m5.sh MOS_RUN GUEST_ROOT
+#   sh tests/m5.sh MOS_RUN GUEST_ROOT MOS_BINDERTEST
 #
+# MOS_BINDERTEST is copied into each VM as /data/local/tmp/mos-bindertest.
 # The VM roots are made next to GUEST_ROOT (GUEST_ROOT-m5a, GUEST_ROOT-m5b).
 # Works in bash, Termux and Android's mksh (adb shell). Prints RESULT: PASS
 # or RESULT: FAIL and exits non-zero on failure.
 set -u
-if [ $# -ne 2 ]; then
-  echo "usage: $0 MOS_RUN GUEST_ROOT" >&2
+if [ $# -ne 3 ]; then
+  echo "usage: $0 MOS_RUN GUEST_ROOT MOS_BINDERTEST" >&2
   exit 2
 fi
 RUN=$1
 G=$(cd "$2" && pwd -P) || exit 2
+BT=$3
 fails=0
 PARTS="system system_ext product vendor vendor_dlkm odm odm_dlkm apex"
 
@@ -54,6 +57,7 @@ mkvm() {
     cp -R "$e" "$v/" || exit 2
   done
   mkdir -p "$v/data/local/tmp"
+  cp "$BT" "$v/data/local/tmp/mos-bindertest" && chmod 755 "$v/data/local/tmp/mos-bindertest"
   for p in $PARTS; do [ -e "$G/$p" ] && ln -s "$G/$p" "$v/$p"; done
   ln -s system/bin "$v/bin"
   : > "$v/.mos-m5-vm"
@@ -125,6 +129,22 @@ in_vm "$VB" /system/bin/sh -c 'echo b > /data/local/tmp/mine' >/dev/null
 same "VM A's write is in its root" "$(cat "$VA/data/local/tmp/mine" 2>&1)" "a"
 same "VM B's write is in its root" "$(cat "$VB/data/local/tmp/mine" 2>&1)" "b"
 same "and not in the shared tree" "$(ls "$G/data/local/tmp/mine" 2>/dev/null)" ""
+
+echo "== Abstract socket names =="
+# VM A holds the name while VM B binds it too and checks its own.
+name=mos.m5.$$
+in_vm "$VA" /data/local/tmp/mos-bindertest abstract-hold "$name" 8 >"$VA/hold.out" &
+hold=$!
+i=0
+until grep -q "^bound" "$VA/hold.out" 2>/dev/null || [ $i -ge 100 ]; do sleep 0.1; i=$((i + 1)); done
+same "VM A holds @$name" "$(cat "$VA/hold.out")" "bound @$name"
+abs=$(in_vm "$VB" /data/local/tmp/mos-bindertest abstract "$name"; echo "== exit $?")
+printf '%s\n' "$abs" | grep -E '^  \[(PASS|FAIL)\]'
+fails=$((fails + $(printf '%s\n' "$abs" | grep -c '^  \[FAIL\]')))
+if [ "$(printf '%s\n' "$abs" | grep -c '^  \[PASS\]')" -lt 10 ] || ! printf '%s\n' "$abs" | grep -qx '== exit 0'; then
+  fail "VM B's checks ran and exited 0" "$abs"
+fi
+wait $hold
 
 echo
 if [ "$fails" -eq 0 ]; then

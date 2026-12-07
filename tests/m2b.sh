@@ -278,6 +278,17 @@ fails=$((fails + $(printf '%s\n' "$asdev" | grep -c '^  \[FAIL\]')))
 if [ "$(printf '%s\n' "$asdev" | grep -c '^  \[PASS\]')" -lt 4 ] || ! printf '%s\n' "$asdev" | grep -qx '== exit 0'; then
   fail "the goldfish address space device (mos-bindertest asdev)" "$asdev"
 fi
+if [ -n "${MOS_RENDER:-}" ]; then
+  # A buffer the CPU drew goes to the renderer by its address (docs/M5.md).
+  dma=$(vm /data/local/tmp/mos-bindertest dma; echo "== exit $?")
+  printf '%s\n' "$dma" | grep -E '^  \[(PASS|FAIL)\]'
+  fails=$((fails + $(printf '%s\n' "$dma" | grep -c '^  \[FAIL\]')))
+  if ! printf '%s\n' "$dma" | grep -q '^  \[PASS\]' || ! printf '%s\n' "$dma" | grep -qx '== exit 0'; then
+    fail "a buffer the CPU drew, to the renderer (mos-bindertest dma)" "$dma
+the renderer's log (.mos/render.log), its end:
+$(grep -v '^I[0-9]' "$G/.mos/render.log" 2>&1 | tail -10)"
+  fi
+fi
 
 echo "== The VM's input devices (M4) =="
 # A touchscreen over the display, from the VM's input server (a socket in the

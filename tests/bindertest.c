@@ -19,9 +19,17 @@
 //   mos-bindertest asdev         the goldfish address space device, as Android 12's
 //                                gralloc uses it (block, host pings, a mapping
 //                                another process shares, freeing); same output
+//   mos-bindertest dma           with a renderer: a buffer drawn with the CPU reaches
+//                                it by its address, as the gralloc's unlock sends it
+//                                (rcUpdateColorBufferDMA), and reads back; same output
 //   mos-bindertest bpf           the VM's bpf maps and programs (docs/M4.md, step 2b),
 //                                as bpfloader, netd and system_server use them; same
 //                                output
+//   mos-bindertest abstract NAME  abstract unix socket names as the VM's own
+//                                (docs/M5.md): NAME binds while another VM holds
+//                                it; names given back, a datagram reply, an
+//                                autobound name; same output
+//   mos-bindertest abstract-hold NAME SECONDS  bind and listen on NAME, say so, wait
 //   mos-bindertest net           what netd needs from the kernel (docs/M4.md, step
 //                                2), as this process gets it: bpf maps, the netlink
 //                                families netd opens, netfilter's socket, socket
@@ -1033,6 +1041,97 @@ static int asdev(void) {
   return fails != 0;
 }
 
+// ---- a buffer the CPU drew, to the renderer ---------------------------------------
+// What goldfish-opengl's mapper3 does when a process unlocks a buffer it
+// wrote with the CPU: the pixels stay in the buffer's address space block,
+// and rcUpdateColorBufferDMA gives the renderer the block's physical address
+// (the mapper's base, learned from a small probe block, plus the buffer's
+// offset), which the renderer reads from this process (render/mos_render.cpp,
+// docs/M5.md). rcReadColorBuffer then reads the color buffer back through the
+// pipe, as a lock for reading does. The renderControl calls are encoded here
+// by hand: opcode, total size, the arguments; no checksums.
+static int io_all(int fd, void *p, size_t n, int wr) {
+  unsigned char *q = p;
+  while (n) {
+    ssize_t r = wr ? write(fd, q, n) : read(fd, q, n);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return -1;
+    q += r;
+    n -= (size_t)r;
+  }
+  return 0;
+}
+
+static unsigned char *put32(unsigned char *q, uint32_t v) { memcpy(q, &v, 4); return q + 4; }
+
+// One call: its arguments (32-bit words, then a 64-bit one and its
+// trailing words if paddr), and the reply's size.
+static int rc_call(int gl, uint32_t op, const uint32_t *arg, int n, const uint64_t *paddr, uint32_t tail, void *reply,
+                   size_t rn) {
+  unsigned char cmd[64], *q = cmd + 8;
+  for (int i = 0; i < n; i++) q = put32(q, arg[i]);
+  if (paddr) {
+    memcpy(q, paddr, 8);
+    q = put32(q + 8, tail);
+  }
+  put32(put32(cmd, op), (uint32_t)(q - cmd));
+  return io_all(gl, cmd, (size_t)(q - cmd), 1) || (rn && io_all(gl, reply, rn, 0)) ? -1 : 0;
+}
+
+static int dma_check(void) {
+  enum { W = 64, H = 32, SIZE = W * H * 4 };
+  enum { RGBA = 0x1908, UBYTE = 0x1401, CLOSE = 10014, READ = 10023, UPDATE_DMA = 10034, CREATE_DMA = 10035 };
+  char d[256];
+  uint64_t reply = 1;
+  // The mapper's probe: the device's physical base (an address less its offset).
+  int probe = open("/dev/goldfish_address_space", O_RDWR | O_CLOEXEC);
+  struct as_allocate pa = {.size = 256};
+  long r = probe < 0 ? -errno : as_ping(probe, 0, 0, 5, &reply);
+  if (!r) r = ioctl(probe, AS_ALLOCATE_BLOCK, &pa) < 0 ? -errno : 0;
+  uint64_t base = pa.phys_addr - pa.offset;
+  // The buffer: a block of its own open, drawn with the CPU.
+  int fd = open("/dev/goldfish_address_space", O_RDWR | O_CLOEXEC);
+  struct as_allocate a = {.size = SIZE};
+  if (!r) r = fd < 0 ? -errno : as_ping(fd, 0, 0, 5, &reply);
+  if (!r) r = ioctl(fd, AS_ALLOCATE_BLOCK, &a) < 0 ? -errno : 0;
+  if (!r) r = as_ping(fd, a.offset, a.size, 1, &reply);
+  // Mapped as goldfish-opengl maps it: PROT_WRITE only.
+  unsigned char *m = r ? MAP_FAILED : mmap(NULL, SIZE, PROT_WRITE, MAP_SHARED, fd, (off_t)a.offset);
+  if (m == MAP_FAILED) {
+    snprintf(d, sizeof d, "the blocks: %s", strerror(r ? (int)-r : errno));
+    result(0, "a buffer the CPU drew reaches the renderer by its address (rcUpdateColorBufferDMA)", d);
+    return 1;
+  }
+  static unsigned char drawn[SIZE];
+  for (int i = 0; i < SIZE; i++) m[i] = drawn[i] = (unsigned char)(i * 7 + i / 256 + 13);
+  uint64_t paddr = base + a.offset;
+
+  // The renderer, as the guest's GL connects (the client flags first).
+  int gl = open("/dev/goldfish_pipe", O_RDWR | O_CLOEXEC);
+  uint32_t flags = 0, cb = 0;
+  int32_t updated = -1;
+  static unsigned char back[SIZE];
+  int ok = gl >= 0 && !io_all(gl, "pipe:opengles", sizeof "pipe:opengles", 1) && !io_all(gl, &flags, 4, 1);
+  uint32_t create[] = {W, H, RGBA, 0 /* FRAMEWORK_FORMAT_GL_COMPATIBLE */};
+  ok = ok && !rc_call(gl, CREATE_DMA, create, 4, NULL, 0, &cb, 4) && cb;
+  uint32_t rect[] = {cb, 0, 0, W, H, RGBA, UBYTE};
+  ok = ok && !rc_call(gl, UPDATE_DMA, rect, 7, &paddr, SIZE, &updated, 4);
+  uint32_t read_args[] = {cb, 0, 0, W, H, RGBA, UBYTE, SIZE};
+  ok = ok && !rc_call(gl, READ, read_args, 8, NULL, 0, back, SIZE);
+  int same = 0;
+  for (int i = 0; ok && i < SIZE; i++) same += back[i] == drawn[i];
+  if (ok) rc_call(gl, CLOSE, &cb, 1, NULL, 0, NULL, 0);
+  snprintf(d, sizeof d, "block at %#llx; color buffer %u, update %d, read back %d of %d bytes as drawn%s", (unsigned long long)paddr,
+           cb, updated, same, SIZE, ok ? "" : " (the renderer's connection failed)");
+  result(ok && updated == 0 && same == SIZE, "a buffer the CPU drew reaches the renderer by its address (rcUpdateColorBufferDMA)",
+         d);
+  if (gl >= 0) close(gl);
+  munmap(m, SIZE);
+  close(fd);
+  close(probe);
+  return fails != 0;
+}
+
 // ---- the VM's bpf maps and programs (bpf(2), emulated) -------------------------
 // bpfloader creates netd's maps (hash and array, some per CPU) and pins them
 // in /sys/fs/bpf; netd and system_server open the pins and read and write
@@ -1646,14 +1745,109 @@ static int net(void) {
   return 0;
 }
 
+// ---- abstract unix socket names (tests/m5.sh) -------------------------------------
+static socklen_t abs_addr(struct sockaddr_un *a, const char *name) {
+  memset(a, 0, sizeof *a);
+  a->sun_family = AF_UNIX;
+  size_t n = strlen(name);
+  memcpy(a->sun_path + 1, name, n);
+  return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+// An address as text: "@name" for an abstract one, "(none)" for an unbound one.
+static const char *abs_text(const struct sockaddr_un *a, socklen_t len, char *out, size_t cap) {
+  long k = (long)len - (long)offsetof(struct sockaddr_un, sun_path);
+  if (k <= 0) snprintf(out, cap, "(none)");
+  else if (a->sun_path[0]) snprintf(out, cap, "%.*s", (int)k, a->sun_path);
+  else snprintf(out, cap, "@%.*s", (int)(k - 1), a->sun_path + 1);
+  return out;
+}
+static int abstract_hold(const char *name, int secs) {
+  struct sockaddr_un a;
+  socklen_t l = abs_addr(&a, name);
+  int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (bind(s, (struct sockaddr *)&a, l) || listen(s, 4)) {
+    printf("bind @%s: %s\n", name, strerror(errno));
+    return 1;
+  }
+  printf("bound @%s\n", name);
+  fflush(stdout);
+  sleep((unsigned)secs);
+  return 0;
+}
+static int abstract_check(const char *name) {
+  char want[128], got[128], buf[16];
+  struct sockaddr_un a, b;
+  socklen_t l = abs_addr(&a, name), bl;
+  snprintf(want, sizeof want, "@%s", name);
+  int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int r = bind(srv, (struct sockaddr *)&a, l);
+  result(r == 0, "bind an abstract name another VM holds", r ? strerror(errno) : want);
+  if (r) return 1;
+  listen(srv, 4);
+  bl = sizeof b;
+  r = getsockname(srv, (struct sockaddr *)&b, &bl);
+  result(!r && !strcmp(abs_text(&b, bl, got, sizeof got), want), "getsockname: the name as bound", got);
+  int again = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  r = bind(again, (struct sockaddr *)&a, l);
+  result(r && errno == EADDRINUSE, "a second bind in this VM: EADDRINUSE", r ? strerror(errno) : "bound");
+  int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  r = connect(c, (struct sockaddr *)&a, l);
+  result(r == 0, "connect to it", r ? strerror(errno) : "");
+  bl = sizeof b;
+  int acc = accept(srv, (struct sockaddr *)&b, &bl);
+  result(acc >= 0 && !strcmp(abs_text(&b, bl, got, sizeof got), "(none)"), "accept: the unbound client's address",
+         acc >= 0 ? got : strerror(errno));
+  bl = sizeof b;
+  r = getpeername(c, (struct sockaddr *)&b, &bl);
+  result(!r && !strcmp(abs_text(&b, bl, got, sizeof got), want), "getpeername: the server's name", got);
+  ssize_t n = write(c, "ping", 4);
+  memset(buf, 0, sizeof buf);
+  ssize_t m = acc >= 0 ? read(acc, buf, sizeof buf - 1) : -1;
+  result(n == 4 && m == 4 && !strcmp(buf, "ping"), "data through it", buf);
+
+  // Datagrams: to a name, and a reply to the address recvfrom gives.
+  char n1[100], n2[100];
+  snprintf(n1, sizeof n1, "%s.d1", name);
+  snprintf(n2, sizeof n2, "%s.d2", name);
+  struct sockaddr_un a1, a2, from;
+  socklen_t l1 = abs_addr(&a1, n1), l2 = abs_addr(&a2, n2), fl = sizeof from;
+  int d1 = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0), d2 = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  int b1 = bind(d1, (struct sockaddr *)&a1, l1), b2 = bind(d2, (struct sockaddr *)&a2, l2);
+  n = sendto(d2, "q", 1, 0, (struct sockaddr *)&a1, l1);
+  memset(buf, 0, sizeof buf);
+  m = recvfrom(d1, buf, sizeof buf - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &fl);
+  result(!b1 && !b2 && n == 1 && m == 1, "a datagram sent to a name", m == 1 ? buf : strerror(errno));
+  n = m == 1 ? sendto(d1, "r", 1, 0, (struct sockaddr *)&from, fl) : -1;
+  memset(buf, 0, sizeof buf);
+  m = recv(d2, buf, sizeof buf - 1, MSG_DONTWAIT);
+  result(n == 1 && m == 1 && buf[0] == 'r', "a reply to the address recvfrom gave", m == 1 ? buf : strerror(errno));
+
+  // An autobound name (the kernel's: 5 hex digits) as getsockname gives it.
+  int d3 = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un a3 = {.sun_family = AF_UNIX};
+  r = bind(d3, (struct sockaddr *)&a3, sizeof(sa_family_t));
+  socklen_t l3 = sizeof a3;
+  getsockname(d3, (struct sockaddr *)&a3, &l3);
+  abs_text(&a3, l3, got, sizeof got);
+  n = sendto(d1, "a", 1, 0, (struct sockaddr *)&a3, l3);
+  memset(buf, 0, sizeof buf);
+  m = recv(d3, buf, sizeof buf - 1, MSG_DONTWAIT);
+  result(!r && strlen(got) == 6 && n == 1 && m == 1, "a datagram to an autobound name, as the kernel chose it", got);
+  printf("  (%d failed)\n", fails);
+  return fails != 0;
+}
+
 int main(int argc, char **argv) {
   self_exe = argv[0];
   if (argc == 2 && !strcmp(argv[1], "egl")) return egl();
   if (argc == 2 && !strcmp(argv[1], "asdev")) return asdev();
+  if (argc == 2 && !strcmp(argv[1], "dma")) return dma_check();
   if (argc == 2 && !strcmp(argv[1], "net")) return net();
   if (argc == 2 && !strcmp(argv[1], "bpf")) return bpf_check();
   if (argc == 2 && !strcmp(argv[1], "ns")) return ns_check();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
+  if (argc == 3 && !strcmp(argv[1], "abstract")) return abstract_check(argv[2]);
+  if (argc == 4 && !strcmp(argv[1], "abstract-hold")) return abstract_hold(argv[2], atoi(argv[3]));
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();
   if (argc != 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "client"))) {

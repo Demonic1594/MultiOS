@@ -124,7 +124,7 @@ static const int trapped[] = {
 };
 // Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
 // namespace, prctl's capability options, getsockopt's SO_PEERCRED and
-// SO_PEERSEC, socket(PF_KEY) and socket(AF_NETLINK), sendto() to a netlink
+// SO_PEERSEC, socket(PF_KEY) and socket(AF_NETLINK), sendto() with an
 // address, and timerfd_create and timer_create on the alarm clocks.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
@@ -1307,14 +1307,21 @@ RT_NOSSP static long se_xattr(long nr, const long a[6]) {
   return 0;
 }
 
-// stat and friends: the guest's owners (owner.c).
-RT_NOSSP static long stat_call(long nr, const long a[6], int buf_arg, int statx) {
+// stat and friends: the guest's owners (owner.c), and the address space
+// device's size (asdev.c) for an fd (fd -1: a path).
+RT_NOSSP static long stat_call(long nr, const long a[6], int buf_arg, int statx, long fd) {
   long r = SYSCALL6(nr, a);
   if (r == 0) {
     if (statx) rt_own_fix_statx((void *)a[buf_arg]);
     else rt_own_fix_stat((void *)a[buf_arg]);
+    rt_as_fix_stat(fd, (void *)a[buf_arg], statx);
   }
   return r;
+}
+
+// The fd an *at() stat call is about: dirfd itself with AT_EMPTY_PATH and "".
+RT_NOSSP static long empty_path_fd(long dirfd, long path, long flags) {
+  return (flags & AT_EMPTY_PATH) && path && !*(const char *)path ? (long)(int)dirfd : -1;
 }
 
 // Unix socket paths. The kernel keeps the path a socket was bound with and
@@ -1327,10 +1334,65 @@ RT_NOSSP static long stat_call(long nr, const long a[6], int buf_arg, int statx)
 static char root_fd_prefix[32];  // "/proc/self/fd/N", or empty
 static size_t root_fd_prefix_len;
 
-// A unix socket address from the kernel, in place: the guest's path. Returns
-// the new length.
+// Abstract unix socket names (sun_path[0] == 0) are the kernel's, one set per
+// network namespace, so every VM and the app would share them: a second VM's
+// phone process finds the first's com.android.internal.telephony bound and
+// stops (PhoneFactory binds it to make sure it runs once), and the guest's
+// apps would reach the phone's own adbd (jdwp-control). A VM's names carry a
+// prefix of its own in the kernel (from its root's path), put on where a name
+// goes in (bind, connect, sendto) and taken off where one comes back
+// (getsockname, getpeername, accept). Left as they are: an autobound name (5
+// hex digits, the kernel's choice, unique already) and one that has the
+// prefix already (a datagram sender's address as recvfrom hands it back, to
+// reply to). Not covered: sendmsg to an abstract address (a seccomp filter
+// can't read msg_name), and recvfrom, recvmsg and /proc/net/unix show the
+// kernel's names. (A network namespace per VM would do it all, as containers
+// and gVisor have it, but an app can't make one; docs/M5.md.)
+static char abs_pre[16];
+static size_t abs_pre_len;
+RT_NOSSP static int abs_autobound(const char *n, long k) {
+  if (k != 5) return 0;
+  for (int i = 0; i < 5; i++)
+    if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return 0;
+  return 1;
+}
+RT_NOSSP static int is_abstract(const void *addr, long len) {
+  const struct sockaddr_un *su = (const struct sockaddr_un *)addr;
+  return su && len > (long)offsetof(struct sockaddr_un, sun_path) && su->sun_family == AF_UNIX && !su->sun_path[0];
+}
+// The call nr with the abstract address a[ai] (length a[ai + 1]) named with
+// the VM's prefix (built in b).
+RT_NOSSP static long abstract_call(long nr, const long a[6], int ai, char *b) {
+  const struct sockaddr_un *su = (const struct sockaddr_un *)a[ai];
+  long off = (long)offsetof(struct sockaddr_un, sun_path), len = a[ai + 1], k = len - off - 1;
+  const char *name = su->sun_path + 1;
+  if (!abs_pre_len || len > (long)sizeof *su || abs_autobound(name, k) ||
+      (k >= (long)abs_pre_len && mequal(name, abs_pre, abs_pre_len)))
+    return SYSCALL6(nr, a);
+  long nl = off + 1 + (long)abs_pre_len + k;
+  if (nl > (long)sizeof *su) return -EINVAL;  // as for a name too long for sun_path
+  struct sockaddr_un *o = (struct sockaddr_un *)b;
+  o->sun_family = AF_UNIX;
+  o->sun_path[0] = 0;
+  mcopy(o->sun_path + 1, abs_pre, abs_pre_len);
+  mcopy(o->sun_path + 1 + abs_pre_len, name, (size_t)k);
+  long la[6];
+  for (int i = 0; i < 6; i++) la[i] = a[i];
+  la[ai] = (long)b;
+  la[ai + 1] = nl;
+  return SYSCALL6(nr, la);
+}
+
+// A unix socket address from the kernel, in place: the guest's path, or the
+// abstract name without the VM's prefix. Returns the new length.
 RT_NOSSP static long unix_unmap(struct sockaddr_un *su, long len) {
   long off = (long)offsetof(struct sockaddr_un, sun_path);
+  if (is_abstract(su, len)) {
+    long k = len - off - 1;
+    if (!abs_pre_len || k < (long)abs_pre_len || !mequal(su->sun_path + 1, abs_pre, abs_pre_len)) return len;
+    mmove_down(su->sun_path + 1, su->sun_path + 1 + abs_pre_len, (size_t)(k - (long)abs_pre_len));
+    return len - (long)abs_pre_len;
+  }
   if (su->sun_family != AF_UNIX || len <= off || su->sun_path[0] != '/') return len;
   ((char *)su)[len < (long)sizeof *su ? len : (long)sizeof *su - 1] = 0;
   char *p = su->sun_path;
@@ -1531,6 +1593,7 @@ RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2
   // services). The emulator's pipe library tries it first, then opens the
   // pipe device; ENODEV is what a kernel without a vsock transport says.
   if (su && len >= 2 && su->sun_family == AF_VSOCK && nr == __NR_connect) return -ENODEV;
+  if (is_abstract(su, len)) return abstract_call(nr, a, 1, b2);
   if (!su || len <= off || su->sun_family != AF_UNIX || su->sun_path[0] != '/') return SYSCALL6(nr, a);
   char gp[sizeof su->sun_path + 1];
   long n = len - off;
@@ -2045,15 +2108,19 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       return umount_call((const char *)a[0], b1);
 
     // the guest's owners (owner.c)
-    case __NR_newfstatat:
+    case __NR_newfstatat: {
+      long fd = empty_path_fd(a[0], a[1], a[3]);
       MAP(1, b1);
-      return stat_call(nr, a, 2, 0);
+      return stat_call(nr, a, 2, 0, fd);
+    }
     case __NR_fstat:
-      return stat_call(nr, a, 1, 0);
+      return stat_call(nr, a, 1, 0, (long)(int)a[0]);
 #ifdef __NR_statx
-    case __NR_statx:
+    case __NR_statx: {
+      long fd = empty_path_fd(a[0], a[1], a[2]);
       MAP(1, b1);
-      return stat_call(nr, a, 4, 1);
+      return stat_call(nr, a, 4, 1, fd);
+    }
 #endif
     case __NR_fchownat:
       if (!a[1]) return -EFAULT;
@@ -2102,7 +2169,8 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
 
     case __NR_bind: case __NR_connect:
       return unix_addr_call(nr, a, b1, b2);
-    case __NR_sendto:  // to a netlink address, the only ones trapped
+    case __NR_sendto:  // with an address: a netlink one, or an abstract name
+      if (is_abstract((const void *)a[4], a[5])) return abstract_call(nr, a, 4, b1);
       return netlink_sendto(a);
     case __NR_getsockname: case __NR_getpeername: case __NR_accept: case __NR_accept4:
       return sock_name_call(nr, a, b1);
@@ -2177,7 +2245,7 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
 #ifdef __x86_64__
     case __NR_stat: case __NR_lstat:
       MAP(0, b1);
-      return stat_call(nr, a, 1, 0);
+      return stat_call(nr, a, 1, 0, -1);
     case __NR_chown: case __NR_lchown:
       MAP(0, b1);
       return rt_own_chown(AT_FDCWD, (const char *)a[0], a[1], a[2], nr == __NR_lchown ? AT_SYMLINK_NOFOLLOW : 0);
@@ -2387,6 +2455,12 @@ int rt_intercept_install(const struct rt_guest *g) {
     snprintf(root_fd_prefix, sizeof root_fd_prefix, "/proc/self/fd/%d", rt_root_fd);
     root_fd_prefix_len = strlen(root_fd_prefix);
   }
+  if (G.root_len) {  // the VM's abstract socket names: FNV-1a of its root's path
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < G.root_len; i++) h = (h ^ (unsigned char)G.root[i]) * 16777619u;
+    snprintf(abs_pre, sizeof abs_pre, "%08x.", h);
+    abs_pre_len = strlen(abs_pre);
+  }
 
   uintptr_t s = (uintptr_t)rt_stub_start, e = (uintptr_t)rt_stub_end;
   static struct bpf bb;
@@ -2426,11 +2500,12 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(0));
   JEQ(AF_KEY, TO_CHECK, 0);
   JEQ(AF_NETLINK, TO_CHECK, TO_ALLOW);
-  // sendto() to a netlink address (12 bytes): on a netlink stand-in, the
-  // runtime's (see dispatch).
+  // sendto() with an address: a netlink one, on a netlink stand-in, is the
+  // runtime's; an abstract unix name gets the VM's prefix (see dispatch).
+  // (send() and a connected socket's sendto have none.)
   JEQ(__NR_sendto, 0, 2);
   LD(ARG_LO(5));
-  JEQ(SOCKADDR_NL_LEN, TO_CHECK, TO_ALLOW);
+  JEQ(0, TO_ALLOW, TO_CHECK);
   // timerfd_create(): the alarm clocks (see dispatch).
   JEQ(__NR_timerfd_create, 0, 3);
   LD(ARG_LO(0));

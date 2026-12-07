@@ -131,8 +131,13 @@ Full design: `docs/DESIGN.md`.
   `opengles`, `GLProcessPipe` and `refcount` connection (the fd and what was
   already read: `runtime/render_proto.h`). Frames: `.mos/screen.png`; log:
   `.mos/render.log`. `/dev/goldfish_address_space` is emulated
-  (`runtime/asdev.c`: a memfd per open, ioctls trapped by command number):
-  the gralloc's buffer memory. On the full image SurfaceFlinger starts and
+  (`runtime/asdev.c`: a memfd per open, ioctls trapped by command number,
+  blocks at the memfd's inode x 1 GB so a block's address names it, stat
+  saying size 0 as the real device does): the gralloc's buffer memory. For
+  `rcUpdateColorBufferDMA` the renderer reads a buffer the CPU drew from
+  the guest process that maps it (`/proc/PID/maps`, then process_vm_readv
+  or `/proc/PID/mem`; `docs/M5.md`, "The renderer and buffers the CPU
+  drew"). On the full image SurfaceFlinger starts and
   the boot animation renders (~12 fps on llvmpipe); system_server then
   stops at `/dev/input` (step 4). `tests/m2b.sh`: 39 checks (the address
   space device; with `MOS_RENDER` set, the guest's EGL comes up on the
@@ -254,10 +259,13 @@ Full design: `docs/DESIGN.md`.
 2. M5 (`docs/M5.md`): the P0 features. Step 1a is done: `mos-run -s` takes
    the read-only partitions from a tree several VMs share, refuses writes
    there (EROFS/EXDEV, by where the kernel lands), and tests/m5.sh checks
-   it; two VMs boot side by side on the dev machine. Next: 1b, abstract
-   socket names per VM (the second VM's phone process crashes on the
-   first's `com.android.internal.telephony`), then 1c, the VM list in the
-   app; then identity profiles and reset as a new device.
+   it; two VMs boot side by side on the dev machine. Step 1b is done:
+   abstract socket names are each VM's own (a prefix per VM, taken off
+   where the kernel gives a name back; the second VM's phone process no
+   longer crash-loops), and the renderer reads buffers the CPU drew (a
+   renderer crashed on `rcUpdateColorBufferDMA` with two VMs up). Next:
+   1c, the VM list in the app; then identity profiles and reset as a new
+   device.
 3. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.

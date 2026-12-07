@@ -30,7 +30,7 @@ adb shell "cd $d && sh m2.sh ./mos-run ./guest ./mos-bindertest-android-x86_64" 
 grep -q 'RESULT: PASS' build/emulator-m2-output.txt
 adb shell "cd $d && sh m2b.sh ./mos-run ./guest ./mos-bindertest-android-x86_64" | tee build/emulator-m2b-output.txt
 grep -q 'RESULT: PASS' build/emulator-m2b-output.txt
-adb shell "cd $d && sh m5.sh ./mos-run ./guest" | tee build/emulator-m5-output.txt
+adb shell "cd $d && sh m5.sh ./mos-run ./guest ./mos-bindertest-android-x86_64" | tee build/emulator-m5-output.txt
 grep -q 'RESULT: PASS' build/emulator-m5-output.txt
 
 # M1, M2, M2b and M5 again, from inside an ordinary app targeting SDK 37: SELinux

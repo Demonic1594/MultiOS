@@ -14,9 +14,14 @@
 // Here each open of the device is a memfd of its own, so the kernel frees
 // it exactly when the driver would, mmap needs nothing from us, and fds
 // passed through binder just work. Its first page is the open's device
-// state (the subdevice, the blocks); blocks follow, page-aligned. Nothing
-// on the host reads them: this guest's GL transport is the pipe, and with
-// DMA off the gralloc copies pixels to the renderer through it.
+// state (the subdevice, the blocks). Its blocks are further in (the file is
+// sparse), at a place of their own: the memfd's inode number times 1 GB
+// (render_proto.h). So a block's physical address names its memfd, as an
+// address in the emulator's guest names its memory: the mapper, unlocking a
+// buffer the CPU wrote, gives the renderer the block's physical address
+// rather than the pixels (rcUpdateColorBufferDMA), and the renderer reads
+// them from the process that sent it, which has the block mapped
+// (render/mos_render.cpp, docs/M5.md).
 //
 // The filter traps ioctl() with the device's five commands on any fd; the
 // handler checks the fd is one of these memfds (its name, then its magic)
@@ -25,12 +30,14 @@
 // Runs inside the SIGSYS handler: freestanding (see rt.h).
 #define _GNU_SOURCE
 #include "rtlib.h"
+#include "render_proto.h"
 
 #include <errno.h>
 #include <linux/falloc.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 struct as_allocate { uint64_t size, offset, phys_addr; };
 struct as_claim { uint64_t offset, size; };
@@ -57,15 +64,16 @@ enum { HMA_ALLOCATE = 1, HMA_UNALLOCATE = 2 };
 #define AS_LINK "/memfd:" AS_NAME " (deleted)"
 #define AS_PAGE 4096ul
 #define AS_MAGIC 0x736f6d2d73616467ull  // "gdas-mos"
-// Where the blocks are in the guest's "physical" memory: the mapper only
-// subtracts offsets from it, and nothing does DMA.
-#define AS_PHYS_BASE 0x400000000ull
+// Where the blocks are in the guest's "physical" memory: a block's address
+// is this plus its offset in the memfd.
+#define AS_PHYS_BASE RENDER_AS_PHYS_BASE
 #define AS_MAX_BLOCKS 240
 
 struct as_state {  // the memfd's first page
   uint64_t magic;
   int64_t subdevice;
   uint64_t end;  // where the next block goes
+  uint64_t limit;  // where this open's blocks must end
   uint32_t lock, nblocks;
   struct { uint64_t offset, size; } block[AS_MAX_BLOCKS];
 };
@@ -79,8 +87,19 @@ RT_NOSSP long rt_as_open(long flags) {
   rt_memset(&init, 0, sizeof init);
   init.magic = AS_MAGIC;
   init.subdevice = SUB_NONE;
-  init.end = AS_PAGE;
-  long r = SYS(__NR_ftruncate, fd, AS_PAGE, 0, 0, 0, 0);
+  // Its blocks' place (render_proto.h); right after the state if the file
+  // can't be that long (then the renderer can't find them).
+  struct stat st;
+  uint64_t base = 0;
+  if (SYS(__NR_fstat, fd, &st, 0, 0, 0, 0) == 0)
+    base = (uint64_t)(uint32_t)st.st_ino << RENDER_AS_OPEN_SHIFT;
+  long r = base ? SYS(__NR_ftruncate, fd, base, 0, 0, 0, 0) : -1;
+  if (r < 0) {
+    base = AS_PAGE;
+    r = SYS(__NR_ftruncate, fd, AS_PAGE, 0, 0, 0, 0);
+  }
+  init.end = base;
+  init.limit = (base == AS_PAGE ? 0 : base) + (1ull << RENDER_AS_OPEN_SHIFT);
   if (r >= 0) r = SYS(__NR_pwrite64, fd, &init, sizeof init, 0, 0, 0);
   if (r < 0) {
     rt_close(fd);
@@ -114,6 +133,7 @@ RT_NOSSP static long allocate(long fd, struct as_state *s, struct as_allocate *r
   if (!size || size < req->size) return -EINVAL;
   if (s->nblocks == AS_MAX_BLOCKS) return -ENOMEM;
   uint64_t off = s->end;
+  if (size > s->limit - off) return -ENOMEM;
   long r = SYS(__NR_ftruncate, fd, off + size, 0, 0, 0, 0);
   if (r < 0) return r;
   s->end = off + size;
@@ -148,6 +168,28 @@ RT_NOSSP static long ping(struct as_state *s, struct as_ping *req) {
   // The host memory allocator: the block is already the guest's memory.
   req->metadata = (req->metadata == HMA_ALLOCATE || req->metadata == HMA_UNALLOCATE) ? 0 : (uint64_t)-EINVAL;
   return 0;
+}
+
+// A stat result for fd: one of ours says size 0, as the device does (it is
+// a character device there). The memfd's own size, past its blocks' place,
+// is more than 2 GB, and libcutils aborts on a memfd that big when libbinder,
+// sending a buffer's handle, asks the size of each fd it owns
+// (ashmem_get_size_region, with sys.use_memfd). Only that big a file can be
+// ours, so the size picks the files worth a look.
+#define STX_SIZE 40  // struct statx, by offset (see owner.c)
+#define STX_BLOCKS 48
+RT_NOSSP void rt_as_fix_stat(long fd, void *st, int statx) {
+  uint64_t size, zero = 0;
+  if (statx) rt_memcpy(&size, (char *)st + STX_SIZE, 8);
+  else size = (uint64_t)((struct stat *)st)->st_size;
+  if (fd < 0 || size < (1ull << RENDER_AS_OPEN_SHIFT) || !is_as_fd(fd)) return;
+  if (statx) {
+    rt_memcpy((char *)st + STX_SIZE, &zero, 8);
+    rt_memcpy((char *)st + STX_BLOCKS, &zero, 8);
+  } else {
+    ((struct stat *)st)->st_size = 0;
+    ((struct stat *)st)->st_blocks = 0;
+  }
 }
 
 // ioctl() with one of rt_as_cmds; -ENOSYS if fd isn't ours (let it through).

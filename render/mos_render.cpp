@@ -26,6 +26,9 @@
 //   refcount       a color buffer's 32-bit handle in; the gralloc holds the
 //                  connection as long as the buffer lives, and closing it
 //                  (in every process) frees the buffer (RefCountPipe)
+//
+// The pixels a guest process drew with the CPU come by address (DMA): see
+// "the guest's buffers" below.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -41,6 +44,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <zlib.h>
 
 #include <atomic>
@@ -54,6 +58,7 @@
 #include "gfxstream/virtio-gpu-gfxstream-renderer-unstable.h"
 #include "gfxstream/virtio-gpu-gfxstream-renderer.h"
 #include "host-common/RefcountPipe.h"
+#include "host-common/dma_device.h"
 #include "host-common/opengles.h"
 #include "render-utils/RenderChannel.h"
 #include "render-utils/Renderer.h"
@@ -349,17 +354,141 @@ static void display(int lfd) {
   }
 }
 
+// ---- the guest's buffers ----------------------------------------------------------
+// A guest process that drew a buffer with the CPU (software rendering, a
+// software video decoder, an app's lockCanvas) unlocks it, and the mapper
+// (goldfish-opengl's mapper3) sends rcUpdateColorBufferDMA with the
+// physical address of the buffer's memory, a block of the goldfish address
+// space device, instead of the pixels. In the emulator that address is in
+// the guest's RAM, which QEMU shares with the renderer; gfxstream asks its
+// DMA callbacks for the host address, and without them it crashes. Here the
+// block is part of a memfd the guest process maps (runtime/asdev.c), and its
+// address names the memfd's inode and the offset (render_proto.h): the
+// callback finds the mapping in the process's maps and reads the pixels
+// (read_guest: same user; on Android, an app may ptrace its own processes,
+// untrusted_app_all.te). Which process: each render thread
+// serves one guest thread, so the one that answered last time first, then
+// every process with a rendering connection.
+static std::mutex gles_lock;
+static std::unordered_map<int, int> gles_pids;  // gles_lock: pid -> connections
+
+static void gles_pid(int pid, int d) {
+  std::lock_guard<std::mutex> g(gles_lock);
+  if ((gles_pids[pid] += d) <= 0) gles_pids.erase(pid);
+}
+
+// Where process pid maps offset off of the address space memfd with inode
+// ino: the address, the bytes from there to the mapping's end, and whether
+// the mapping is readable.
+static bool find_block(int pid, uint64_t ino, uint64_t off, uintptr_t *at, size_t *len, bool *readable) {
+  char path[32];
+  snprintf(path, sizeof path, "/proc/%d/maps", pid);
+  FILE *f = fopen(path, "re");
+  if (!f) return false;
+  char line[1024];
+  bool found = false;
+  while (!found && fgets(line, sizeof line, f)) {
+    unsigned long lo, hi;
+    unsigned long long pgoff, inode;
+    unsigned maj, min;
+    char perms[8];
+    int n = 0;
+    if (sscanf(line, "%lx-%lx %7s %llx %x:%x %llu %n", &lo, &hi, perms, &pgoff, &maj, &min, &inode, &n) < 7 ||
+        inode != ino || !strstr(line + n, "goldfish_address_space") || off < pgoff || off - pgoff >= hi - lo)
+      continue;
+    *at = lo + (uintptr_t)(off - pgoff);
+    *len = hi - *at;
+    *readable = perms[0] == 'r';
+    found = true;
+  }
+  fclose(f);
+  return found;
+}
+
+// len bytes at address at of process pid. goldfish-opengl maps the blocks
+// PROT_WRITE only, which process_vm_readv refuses; the kernel reads those for
+// /proc/PID/mem, as for a debugger (the same permission: ptrace).
+static bool read_guest(int pid, uintptr_t at, size_t len, bool readable, unsigned char *dst, int *err) {
+  if (readable) {
+    struct iovec mine = {dst, len}, theirs = {reinterpret_cast<void *>(at), len};
+    ssize_t r = process_vm_readv(pid, &mine, 1, &theirs, 1, 0);
+    if (r == (ssize_t)len) return true;
+    *err = r < 0 ? errno : EIO;
+    return false;
+  }
+  char path[32];
+  snprintf(path, sizeof path, "/proc/%d/mem", pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    *err = errno;
+    return false;
+  }
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = pread(fd, dst + got, len - got, (off_t)(at + got));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      *err = n < 0 ? errno : EIO;
+      break;
+    }
+    got += (size_t)n;
+  }
+  close(fd);
+  return got == len;
+}
+
+static const size_t kZeros = 256u << 20;
+static void *zeros;  // what an address we can't read gives: read-only zero pages, none in memory
+
+static void *dma_get(uint64_t paddr) {
+  static thread_local std::vector<unsigned char> px;
+  static thread_local int last = -1;
+  static std::atomic<int> told{0};
+  uint64_t off = paddr - RENDER_AS_PHYS_BASE, ino = off >> RENDER_AS_OPEN_SHIFT;
+  std::vector<int> pids;
+  if (last > 0) pids.push_back(last);
+  {
+    std::lock_guard<std::mutex> g(gles_lock);
+    for (auto &p : gles_pids)
+      if (p.first != last) pids.push_back(p.first);
+  }
+  int err = 0;
+  for (int pid : pids) {
+    uintptr_t at;
+    size_t len;
+    bool readable;
+    if (paddr < RENDER_AS_PHYS_BASE || !find_block(pid, ino, off, &at, &len, &readable)) continue;
+    if (len > kZeros) len = kZeros;
+    if (px.size() < len) px.resize(len);
+    if (read_guest(pid, at, len, readable, px.data(), &err)) {
+      static std::atomic<int> firsts{0};
+      if (last != pid && firsts++ < 20)
+        say("rcUpdateColorBufferDMA: pixels from process %d (%zu bytes, %s)", pid, len,
+            readable ? "process_vm_readv" : "/proc/PID/mem");
+      last = pid;
+      return px.data();
+    }
+  }
+  if (told++ < 5)
+    say("rcUpdateColorBufferDMA: the pixels at %#llx: %s (the buffer shows black)", (unsigned long long)paddr,
+        err ? strerror(err) : "no guest process maps them");
+  return zeros;
+}
+
+static void dma_unlock(uint64_t) {}
+
 // ---- connections ------------------------------------------------------------------
 
 // One guest rendering connection: a RenderChannel, whose render thread
 // decodes and runs what the guest sends.
-static void serve_gles(int fd, std::string first, std::string who) {
+static void serve_gles(int fd, std::string first, std::string who, int pid) {
   gfxstream::RenderChannelPtr ch = (*renderer)->createRenderChannel(nullptr, (uint32_t)-1);
   if (!ch) {
     say("%s: no render channel", who.c_str());
     close(fd);
     return;
   }
+  gles_pid(pid, 1);
   std::thread replies([&ch, fd] {
     for (;;) {
       ch->waitUntilReadable();
@@ -389,6 +518,7 @@ static void serve_gles(int fd, std::string first, std::string who) {
   }
   ch->stop();
   replies.join();
+  gles_pid(pid, -1);
   close(fd);
 }
 
@@ -471,7 +601,7 @@ static void take(int lfd) {
   h.who[sizeof h.who - 1] = 0;
   std::string who = h.who;
   if (h.service == RENDER_OPENGLES) {
-    std::thread(serve_gles, fd, std::move(first), who + "[" + std::to_string(h.pid) + "]").detach();
+    std::thread(serve_gles, fd, std::move(first), who + "[" + std::to_string(h.pid) + "]", h.pid).detach();
   } else if (h.service == RENDER_PROCESS) {
     std::thread(serve_process, fd, std::move(first), who, h.pid).detach();
   } else if (h.service == RENDER_REFCOUNT) {
@@ -546,6 +676,12 @@ int main(int argc, char **argv) {
     say("gfxstream did not start (%d)", e);
     return 1;
   }
+  // The DMA callbacks (above), in place of the emulator's, which gfxstream's
+  // start-up set and which need QEMU.
+  zeros = mmap(nullptr, kZeros, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (zeros == MAP_FAILED) zeros = nullptr;
+  emugl::set_emugl_dma_get_host_addr(dma_get);
+  emugl::set_emugl_dma_unlock(dma_unlock);
   auto hw = (*renderer)->getHardwareStrings();
   say("renderer ready: %s / %s / %s", hw.vendor.c_str(), hw.renderer.c_str(), hw.version.c_str());
   // The display's socket, for the app (a stale one from an earlier boot goes).
