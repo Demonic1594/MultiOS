@@ -91,6 +91,14 @@ void rt_vm_peer_cred(long pid, unsigned *uid, unsigned *gid);
 // init), and read by the handler, which shows it to the guest as 1.
 void rt_vm_set_init(long pid);
 long rt_vm_init_pid(void);
+// The VM's bind mounts (clean guest paths): add or replace the one on target
+// (0 or -errno), remove it (0, or -EINVAL if there is none), and look up the
+// deepest one a path is in: its source in src, and how much of p it covers
+// (0: none).
+#define RT_BIND_PATH 128  // the longest path (with its NUL) a bind mount can name
+long rt_vm_bind(const char *source, const char *target);
+long rt_vm_unbind(const char *target);
+size_t rt_vm_bound(const char *p, char *src, size_t cap);
 // A pid the guest names, as the host's (1: init), and a host pid as the
 // guest sees it (intercept.c).
 long rt_host_pid(long pid);

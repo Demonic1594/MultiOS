@@ -618,6 +618,8 @@ static void guest_seccomp(void *arg) {
          "a seccomp filter of the guest's own: it decides for the guest, not for the runtime", d);
 }
 
+static void *rt_thread(void *arg) { return arg; }
+
 // AlarmManager's timers (system_server): a timerfd on each alarm clock, which
 // takes CAP_WAKE_ALARM; without them it falls back to a path that crashes
 // system_server on the first alarm with a listener.
@@ -638,6 +640,40 @@ static void alarm_timers(void) {
          "alarm timers, as AlarmManager arms them (timerfd on the alarm clocks, with CAP_WAKE_ALARM)", d);
   if (fd >= 0) close(fd);
   if (fr >= 0) close(fr);
+
+  // Bluetooth's alarms: a POSIX timer on the boot time alarm clock (it aborts
+  // without one).
+  struct sigevent sev = {.sigev_notify = SIGEV_NONE};
+  timer_t tm;
+  int tc = timer_create(CLOCK_BOOTTIME_ALARM, &sev, &tm);
+  int te = tc ? errno : 0;
+  int ts = tc ? -1 : timer_settime(tm, 0, &its, NULL);
+  struct itimerspec left = {.it_value = {.tv_sec = 1}};
+  if (ts == 0) {
+    struct timespec nap = {.tv_nsec = 30 * 1000 * 1000};
+    nanosleep(&nap, NULL);
+    timer_gettime(tm, &left);
+  }
+  snprintf(d, sizeof d, "timer_create %s; armed for 10 ms %d, left after 30 ms %ld ns", tc ? strerror(te) : "ok", ts,
+           (long)(left.it_value.tv_sec * 1000000000L + left.it_value.tv_nsec));
+  result(tc == 0 && ts == 0 && left.it_value.tv_sec == 0 && left.it_value.tv_nsec == 0,
+         "a POSIX timer on an alarm clock, as Bluetooth arms its alarms (timer_create)", d);
+  if (tc == 0) timer_delete(tm);
+
+  // ...whose callback thread is a real-time one (bionic's pthread_create
+  // fails when the policy is refused).
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setinheritsched(&at, PTHREAD_EXPLICIT_SCHED);
+  pthread_attr_setschedpolicy(&at, SCHED_FIFO);
+  struct sched_param sp = {.sched_priority = 1};
+  pthread_attr_setschedparam(&at, &sp);
+  pthread_t th;
+  int pc = pthread_create(&th, &at, rt_thread, NULL);
+  if (pc == 0) pthread_join(th, NULL);
+  pthread_attr_destroy(&at);
+  snprintf(d, sizeof d, "pthread_create with SCHED_FIFO: %s", pc ? strerror(pc) : "ok");
+  result(pc == 0, "a real-time thread, as Bluetooth makes its timer thread (CAP_SYS_NICE)", d);
 }
 
 static int kernel(void) {

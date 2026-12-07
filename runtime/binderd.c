@@ -122,6 +122,7 @@ struct node {
   int internal_strong_refs, local_strong_refs, local_weak_refs, tmp_refs;
   int has_strong_ref, pending_strong_ref, has_weak_ref, pending_weak_ref;
   int has_async_transaction, accept_fds;
+  int txn_security_ctx;  // FLAT_BINDER_FLAG_TXN_SECURITY_CTX: its transactions carry the sender's context
   struct list async_todo;
   struct list refs;
 };
@@ -157,6 +158,7 @@ struct transaction {
   struct buffer *buffer;
   uint32_t code, flags;
   int sender_euid, sender_pid, need_reply;
+  uint64_t security_ctx;  // the sender's context in the target's buffer (BR_TRANSACTION_SEC_CTX), or 0
   int nfds;
   int fds[MB_MAX_FDS];
   uint64_t fd_offs[MB_MAX_FDS];  // where in the target's buffer memfd each fd goes
@@ -232,6 +234,7 @@ static struct node *new_node(struct proc *p, uint64_t ptr, uint64_t cookie, uint
   n->cookie = cookie;
   n->id = next_node_id++;
   n->accept_fds = !!(flags & FLAT_BINDER_FLAG_ACCEPTS_FDS);
+  n->txn_security_ctx = !!(flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX);
   n->work.type = W_NODE;
   list_init(&n->work.entry);
   list_init(&n->async_todo);
@@ -819,7 +822,15 @@ static void transaction(struct thread *th, const struct binder_transaction_data 
   t->flags = tr->flags;
 
   if (tr->offsets_size % sizeof(uint64_t)) goto fail_t;
-  t->buffer = alloc_buffer(tp, tr->data_size, tr->offsets_size, extra, !reply && (tr->flags & TF_ONE_WAY));
+  // The sender's security context, for a node that asks for it (servicemanager
+  // and keystore2 check their callers' SELinux permissions with it): at the end
+  // of the buffer, after the scatter-gather area, as the driver puts it. Every
+  // guest process has the VM's one context (MB_SECCTX, as SO_PEERSEC and
+  // /proc/self/attr/current say).
+  static const char secctx[] = MB_SECCTX;
+  size_t added = target_node && target_node->txn_security_ctx ? ALIGN8(sizeof secctx) : 0;
+  t->buffer = alloc_buffer(tp, tr->data_size, tr->offsets_size, extra + added,
+                           !reply && (tr->flags & TF_ONE_WAY));
   if (!t->buffer) {
     LOG("%d: no buffer space in %d for %llu bytes", p->pid, tp->pid, (unsigned long long)tr->data_size);
     goto fail_t;
@@ -837,6 +848,11 @@ static void transaction(struct thread *th, const struct binder_transaction_data 
     free_buffer(tp, b, failed_at);
     err = e;
     goto fail_t;
+  }
+  if (added) {
+    size_t at = ALIGN8(tr->data_size) + ALIGN8(tr->offsets_size) + ALIGN8(extra);
+    memcpy(tp->area + t->buffer->off + at, secctx, sizeof secctx);
+    t->security_ctx = tp->ubase + t->buffer->off + at;
   }
 
   if (reply) {
@@ -1112,7 +1128,7 @@ static int thread_read(struct thread *th, struct readout *o, int first) {
       l = &p->todo;
     else
       break;
-    if (o->cap < o->len + sizeof(struct binder_transaction_data) + 4) break;
+    if (o->cap < o->len + sizeof(struct binder_transaction_data_secctx) + 4) break;
     struct work *w = container_of(l->next, struct work, entry);
     dequeue(w);
     struct transaction *t = NULL;
@@ -1193,7 +1209,7 @@ static int thread_read(struct thread *th, struct readout *o, int first) {
     if (b->target_node) {
       tr.target.ptr = b->target_node->ptr;
       tr.cookie = b->target_node->cookie;
-      cmd = BR_TRANSACTION;
+      cmd = t->security_ctx ? BR_TRANSACTION_SEC_CTX : BR_TRANSACTION;
     } else {
       cmd = BR_REPLY;
     }
@@ -1215,6 +1231,10 @@ static int thread_read(struct thread *th, struct readout *o, int first) {
     put32(o, cmd);
     memcpy(o->buf + o->len, &tr, sizeof tr);
     o->len += sizeof tr;
+    if (cmd == BR_TRANSACTION_SEC_CTX) {  // struct binder_transaction_data_secctx
+      memcpy(o->buf + o->len, &t->security_ctx, 8);
+      o->len += 8;
+    }
     if (cmd != BR_REPLY && !(t->flags & TF_ONE_WAY)) {
       t->to_parent = th->stack;
       t->to_thread = th;

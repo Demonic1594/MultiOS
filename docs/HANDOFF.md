@@ -235,13 +235,13 @@ Full design: `docs/DESIGN.md`.
 
 ## Next
 1. M4 (`docs/M4.md`): the launcher, to a home screen in the app's window.
-   Steps 1 (input) and most of 2 are done: the full image boots to
-   `sys.boot_completed` on the development machine. Next: why user 0 stays
-   locked (FallbackHome: vold's and StorageManager's user unlock), the
-   launcher; the RIL's log spam (`Can't connect to port`, which makes logd
-   drop lines); netlink and NFLOG (2c), iptables, marks and /proc/sys/net
-   (2d). Then the full framework in the test app (options A to C in
-   docs/M4.md). A zero-copy display path (B or C in `docs/M3.md`, "Step 4:
+   Steps 1 (input), most of 2 and 3 are done: the full image boots to the
+   Launcher3 home screen on the development machine (binder's security
+   context, the VM's bind mounts, no app data isolation, no Bluetooth).
+   Next: the full framework in the test app (step 4, options A to C in
+   docs/M4.md), so the phone shows the home screen; netlink and NFLOG (2c),
+   iptables, marks and /proc/sys/net (2d); webview_zygote (its own
+   `/data/user/0` link). A zero-copy display path (B or C in `docs/M3.md`, "Step 4:
    Choices") when frame cost matters.
 2. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid

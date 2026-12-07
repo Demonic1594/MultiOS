@@ -38,7 +38,9 @@ init is the VM's pid 1 and sets up the VM's cgroups, and netd registers.
 With the framework's next needs answered (alarm timers, thread priorities,
 `/proc/<pid>/status`, the image's own kernel identity), the full image boots
 to `sys.boot_completed` on the development machine and the framework draws
-its first window.
+its first window. Step 3: user 0 unlocks (binder's security context for
+keystore2), apps start and find their data (the VM's bind mounts), and the
+full image reaches the Launcher3 home screen on the development machine.
 
 ## Run the tests on your phone (no PC needed)
 

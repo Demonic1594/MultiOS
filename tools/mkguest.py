@@ -678,7 +678,21 @@ VM_PROPS = {
     # Shared memory (ashmem: fast message queues, SharedMemory, CursorWindow)
     # from memfd, as libcutils does when asked: there is no /dev/ashmem.
     "sys.use_memfd": "true",
+    # No per-app view of /data: zygote's app data isolation (Android 11+)
+    # mounts a tmpfs over /data/user and /data/user_de in each app's mount
+    # namespace, then makes /data/user/0 there. The VM's processes share one
+    # mount table (no mount namespaces) and its tmpfs mounts change nothing,
+    # so the link already exists and zygote aborts the app. Android's own
+    # switch for it (ProcessList).
+    "persist.zygote.app_data_isolation": "false",
 }
+# Hardware the VM doesn't have, which the image's feature files declare:
+# SystemConfig drops an unavailable-feature after reading them all, and the
+# framework then starts nothing for it. Bluetooth: the emulator's HAL (btlinux)
+# needs an HCI controller from the emulator (bt_vhci_forwarder), and without
+# one the Bluetooth stack aborts at start and restarts, over and over.
+VM_UNAVAILABLE_FEATURES = ("android.hardware.bluetooth", "android.hardware.bluetooth_le")
+VM_FEATURES_FILE = "/vendor/etc/permissions/multios-vm.xml"
 VM_PROPS_FILE = "/system/build.prop"  # where VM_PROPS no image file sets go
 # The properties the emulator gives the guest at boot, which the VM's pipe
 # server answers with (qemud boot-properties; the image's qemu-props sets
@@ -698,7 +712,7 @@ TRACEFS = "/sys/kernel/tracing"
 def vm_config(root):
     """The VM fstab for every /vendor/etc/fstab.*, VM_PROPS (in the property
     files that set them, or added to VM_PROPS_FILE; init.rc's later
-    sys.use_memfd too), writable in-kernel low
+    sys.use_memfd too), the features it lacks, writable in-kernel low
     memory killer parameters (lmkd then records the framework's targets
     instead of exiting for want of memory pressure events: docs/M2b.md), an
     empty tracefs and the boot properties of the pipe server. Idempotent."""
@@ -754,6 +768,13 @@ def vm_config(root):
     done.append(LMK_PARAMS)
     os.makedirs(os.path.join(root, TRACEFS.lstrip("/"), "events"), exist_ok=True)
     done.append(TRACEFS)
+    if os.path.isdir(os.path.join(root, os.path.dirname(VM_FEATURES_FILE).lstrip("/"))):
+        with open(os.path.join(root, VM_FEATURES_FILE.lstrip("/")), "w") as f:
+            f.write("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<!-- MultiOS VM (tools/mkguest.py): hardware the VM doesn't have -->\n<permissions>\n"
+                    + "".join(f'    <unavailable-feature name="{n}" />\n' for n in VM_UNAVAILABLE_FEATURES)
+                    + "</permissions>\n")
+        done.append(VM_FEATURES_FILE)
     return done
 
 

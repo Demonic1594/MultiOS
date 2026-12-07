@@ -103,6 +103,7 @@ static const int trapped[] = {
   __NR_umount2, __NR_unshare, __NR_setns, __NR_bind, __NR_connect,
   __NR_getsockname, __NR_getpeername, __NR_accept, __NR_accept4,
   __NR_getrlimit, __NR_setrlimit, __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
+  __NR_sched_setscheduler, __NR_sched_setparam, __NR_sched_setattr,
   __NR_getdents64, __NR_seccomp,
   // netd's and bpfloader's maps (bpf.c)
   __NR_bpf,
@@ -123,7 +124,8 @@ static const int trapped[] = {
 };
 // Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
 // namespace, prctl's capability options, getsockopt's SO_PEERCRED and
-// SO_PEERSEC, socket(PF_KEY) and timerfd_create on the alarm clocks.
+// SO_PEERSEC, socket(PF_KEY), and timerfd_create and timer_create on the
+// alarm clocks.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
 // Paths that stay on the host: the kernel's views, which the guest shares,
@@ -179,7 +181,7 @@ static const char *const pipe_dev[] = {"/dev/goldfish_pipe", "/dev/qemu_pipe"};
 // What a process's SELinux context (/proc/<pid>/attr/current) reads as. Not
 // the host's (that would give away the app sandbox), and some guest code
 // aborts if it reads nothing (servicemanager's getcon).
-static const char guest_secontext[] = "u:r:kernel:s0";
+static const char guest_secontext[] = MB_SECCTX;
 #define SELINUXFS "/sys/fs/selinux"
 // The VM's bpffs, where bpfloader pins the maps and programs (bpf.c).
 #define BPFFS "/sys/fs/bpf"
@@ -382,6 +384,29 @@ RT_NOSSP static const char *proc_init(const char *rest, char *buf, size_t cap) {
   return buf;
 }
 
+// The VM's bind mounts (owner.c), on a path in the tree, in place: the part
+// of s in a mount's target becomes its source, again while that lands in
+// another one (init binds /data/data on /data/user/0, then /data/user on
+// /data_mirror/data_ce/null). This is PRoot's model, prefix substitution,
+// with the table filled by the guest's own mount calls (mount_call). It
+// applies to the absolute paths the guest names, not to a relative path from
+// outside a target, nor where the kernel's walk goes through a symlink or
+// "..". 0, or -1 if it would not fit in cap.
+#define BIND_HOPS 8
+RT_NOSSP static int bind_path(char *s, size_t cap) {
+  char src[RT_BIND_PATH];
+  for (int hop = 0; hop < BIND_HOPS; hop++) {
+    size_t t = rt_vm_bound(s, src, sizeof src);
+    if (!t) return 0;
+    size_t k = slen(src), n = slen(s);
+    if (k + (n - t) + 1 > cap) return -1;
+    if (k < t) mmove_down(s + k, s + t, n - t + 1);
+    else for (size_t i = n - t + 1; i--;) s[k + i] = s[t + i];
+    mcopy(s, src, k);
+  }
+  return 0;
+}
+
 RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int virt) {
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
@@ -418,6 +443,7 @@ guest:;
   mcopy(buf, G.root, G.root_len);
   mcopy(buf + G.root_len, pre, a);
   mcopy(buf + G.root_len + a, rest, n + 1);
+  if (!a && bind_path(buf + G.root_len, cap - G.root_len)) return NULL;
   return buf;
 }
 
@@ -1277,11 +1303,58 @@ RT_NOSSP static long guest_filter(long nr, long a[6]) {
                   CLONE_NEWPID | CLONE_NEWNET | 0x80 /* CLONE_NEWTIME */)
 
 // mount and umount: the guest's tree is one directory, which init's mounts
-// (tmpfs on /apex and /linkerconfig, cgroups, bind mounts) would only hide.
-// They succeed and change nothing, if the target exists.
-RT_NOSSP static long mount_call(const char *target) {
+// (tmpfs on /apex and /linkerconfig, cgroups) would only hide. They succeed
+// and change nothing, if the target exists. Bind mounts of one part of the
+// tree on another are the exception: Android 11 and later find app data
+// through them (init's /data/data on /data/user/0, which apps open as their
+// data directory, and the /data_mirror views installd uses; /mnt/user/0 on
+// /storage). They go in the VM's table (bind_path), as the kernel's mount
+// table would hold them: a boot starts without any. A bind of a directory
+// on one inside it, or the reverse (init's /linkerconfig/bootstrap on
+// /linkerconfig), stays a no-op: the table has no view of what a mount hides.
+#define MS_REMOUNT_ 32
+#define MS_BIND_ 4096
+// A clean guest path ("/a/b") in the tree: not /dev, /proc or /sys, no "//",
+// "." or ".." components, no trailing slash, shorter than the table's paths.
+RT_NOSSP static int bind_able(const char *p) {
+  if (!p || p[0] != '/' || !p[1] || has_prefix(p, "/dev") || has_prefix(p, "/proc") || has_prefix(p, "/sys"))
+    return 0;
+  size_t i = 0;
+  for (; p[i]; i++) {
+    if (p[i] != '/') continue;
+    if (p[i + 1] == '/' || !p[i + 1]) return 0;
+    if (p[i + 1] == '.' && (p[i + 2] == '/' || !p[i + 2] || (p[i + 2] == '.' && (p[i + 3] == '/' || !p[i + 3]))))
+      return 0;
+  }
+  return i < RT_BIND_PATH;
+}
+
+RT_NOSSP static long target_stat(const char *target, char *b1) {
   char st[256];
-  return target ? rt_syscall(__NR_newfstatat, AT_FDCWD, (long)target, (long)st, 0, 0, 0) : -EFAULT;
+  const char *m = map_path(target, b1, BUFSZ, 1);
+  if (!m) return target ? -ENAMETOOLONG : -EFAULT;
+  return rt_syscall(__NR_newfstatat, AT_FDCWD, (long)m, (long)st, 0, 0, 0);
+}
+
+RT_NOSSP static long mount_call(const long a[6], char *b1, char *b2) {
+  const char *src = (const char *)a[0], *dst = (const char *)a[1];
+  if ((a[3] & MS_BIND_) && !(a[3] & MS_REMOUNT_) && bind_able(src) && bind_able(dst) &&
+      !has_prefix(src, dst) && !has_prefix(dst, src)) {
+    struct stat ss, ds;
+    const char *ms = map_path(src, b1, BUFSZ, 1), *md = map_path(dst, b2, BUFSZ, 1);
+    if (!ms || !md) return -ENAMETOOLONG;
+    long r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)ms, (long)&ss, 0, 0, 0);
+    if (!r) r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)md, (long)&ds, 0, 0, 0);
+    if (r) return r;
+    if (S_ISDIR(ss.st_mode) != S_ISDIR(ds.st_mode)) return S_ISDIR(ss.st_mode) ? -ENOTDIR : -EISDIR;
+    return rt_vm_bind(src, dst);
+  }
+  return target_stat(dst, b1);
+}
+
+RT_NOSSP static long umount_call(const char *target, char *b1) {
+  if (bind_able(target) && !rt_vm_unbind(target)) return 0;
+  return target_stat(target, b1);
 }
 
 // uname: the VM's kernel release and version (mkguest --kernel), as its
@@ -1365,14 +1438,16 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     // that does nothing stands in.
     case __NR_socket:
       return rt_syscall(__NR_socket, AF_UNIX, SOCK_DGRAM | (a[1] & (SOCK_CLOEXEC | SOCK_NONBLOCK)), 0, 0, 0, 0);
-    // timerfd_create on an alarm clock, the only ones trapped: AlarmManager
-    // (system_server, which has CAP_WAKE_ALARM) arms its alarms on them. They
+    // timerfd_create and timer_create on an alarm clock, the only ones
+    // trapped: AlarmManager (system_server, which has CAP_WAKE_ALARM) arms its
+    // alarms on timerfds, Bluetooth (CAP_WAKE_ALARM too) on a POSIX timer. They
     // tell the time as CLOCK_REALTIME and CLOCK_BOOTTIME do and differ only in
     // waking a suspended device, which a VM has no use for; the app may not
     // have them: their clocks stand in.
-    case __NR_timerfd_create: {
+    case __NR_timerfd_create:
+    case __NR_timer_create: {  // (timer_create: EOPNOTSUPP first on a host with no RTC to wake it)
       long r = SYSCALL6(nr, a);
-      if (r != -EPERM || !rt_cred_capable(CAP_WAKE_ALARM_)) return r;
+      if ((r != -EPERM && r != -EOPNOTSUPP) || !rt_cred_capable(CAP_WAKE_ALARM_)) return r;
       a[0] = a[0] == CLOCK_REALTIME_ALARM ? CLOCK_REALTIME : CLOCK_BOOTTIME;
       break;
     }
@@ -1491,11 +1566,9 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_setns:
       return 0;
     case __NR_mount:
-      MAP(1, b1);
-      return mount_call((const char *)a[1]);
+      return mount_call(a, b1, b2);
     case __NR_umount2:
-      MAP(0, b1);
-      return mount_call((const char *)a[0]);
+      return umount_call((const char *)a[0], b1);
 
     // the guest's owners (owner.c)
     case __NR_newfstatat:
@@ -1572,6 +1645,16 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       if (a[0] == 0 /* PRIO_PROCESS */) a[1] = rt_host_pid(a[1]);
       long r = SYSCALL6(nr, a);
       return r == -EACCES || (r == -EPERM && rt_cred_capable(CAP_SYS_NICE_)) ? 0 : r;
+    }
+    // Real-time scheduling (SCHED_FIFO, SCHED_RR) for a thread of a process
+    // with CAP_SYS_NICE: Bluetooth (zygote gives it the capability) creates
+    // its timer and audio threads so, and bionic's pthread_create fails when
+    // the policy is refused. The app may not (its RLIMIT_RTPRIO is 0): the
+    // call succeeds and the thread keeps its normal policy.
+    case __NR_sched_setscheduler: case __NR_sched_setparam: case __NR_sched_setattr: {
+      a[0] = rt_host_pid(a[0]);
+      long r = SYSCALL6(nr, a);
+      return r == -EPERM && rt_cred_capable(CAP_SYS_NICE_) ? 0 : r;
     }
     case __NR_ioprio_set: {
       if (a[0] == 1 /* IOPRIO_WHO_PROCESS */) a[1] = rt_host_pid(a[1]);
@@ -1798,6 +1881,11 @@ int rt_intercept_install(const struct rt_guest *g) {
   JEQ(AF_KEY, TO_CHECK, TO_ALLOW);
   // timerfd_create(): the alarm clocks (see dispatch).
   JEQ(__NR_timerfd_create, 0, 3);
+  LD(ARG_LO(0));
+  JEQ(CLOCK_REALTIME_ALARM, TO_CHECK, 0);
+  JEQ(CLOCK_BOOTTIME_ALARM, TO_CHECK, TO_ALLOW);
+  // timer_create(): the same.
+  JEQ(__NR_timer_create, 0, 3);
   LD(ARG_LO(0));
   JEQ(CLOCK_REALTIME_ALARM, TO_CHECK, 0);
   JEQ(CLOCK_BOOTTIME_ALARM, TO_CHECK, TO_ALLOW);

@@ -198,6 +198,13 @@ same "the VM's kernel is the image's own: uname, /proc/version, kernel.osrelease
 check "and its configuration (/proc/config.gz)" \
   "$(vm /system/bin/sh -c 'zcat /proc/config.gz | grep -E "^CONFIG_(ANDROID_BINDER_IPC|IKCONFIG_PROC)=" | sort' 2>&1 | tr '\n' ' ')" \
   -F "CONFIG_ANDROID_BINDER_IPC=y CONFIG_IKCONFIG_PROC=y "
+# Bind mounts within the tree go in the VM's mount table (init's /data/data on
+# /data/user/0 is where apps open their data); umount takes them out again.
+same "a bind mount shows its source at the target until umount (as init's /data/data on /data/user/0)" \
+  "$(vm /system/bin/sh -c 't=/data/local/tmp; rm -rf $t/bs $t/bd; mkdir $t/bs $t/bd && echo hi >$t/bs/f &&
+      mount -o bind $t/bs $t/bd && cat $t/bd/f && umount $t/bd && ls $t/bd | wc -l; rm -rf $t/bs $t/bd' 2>&1 |
+     tr -s ' \n' '  ')" \
+  "hi 0 "
 log=$(cat "$G/.mos/kmsg" 2>&1)
 gone=$(printf '%s\n' "$log" | sed -n "s/.*Service 'apexd-bootstrap' (pid \([0-9]*\)) exited.*/\1/p" | head -1)
 if [ -n "$gone" ] && [ ! -e "$G/sys/fs/cgroup/uid_0/pid_$gone" ] &&

@@ -53,6 +53,10 @@ struct mb_reply {
   uint64_t token;          // MB_OPEN: the process token
 };
 
+// The SELinux context of every guest process (binder's sender context,
+// SO_PEERSEC, /proc/self/attr/current).
+#define MB_SECCTX "u:r:kernel:s0"
+
 #define MB_MAX_READ 4096   // BR_* bytes per reply
 #define MB_MAX_FDS 64      // fds per transaction
 #define MB_STAGE_SIZE (1u << 21)  // per-thread staging memfd (2 MB)

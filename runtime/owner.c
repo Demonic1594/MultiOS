@@ -16,7 +16,8 @@
 // in-process exec keeps it. Readers take no lock; writers take a spinlock
 // whose holder is a thread id, taken over if that thread is gone. The file
 // also holds the guest credentials of each process by pid, for SO_PEERCRED.
-// The tree's own (dev, ino) is recorded: a copied tree starts afresh.
+// The tree's own (dev, ino) is recorded: a copied tree starts afresh. Last,
+// the VM's bind mounts (intercept.c), which a boot clears like the kernel's.
 //
 // rt_vm_setup is host code (before the guest starts); the rest runs inside
 // the SIGSYS handler: freestanding (see rt.h).
@@ -48,6 +49,12 @@ struct cred_ent {
   uint32_t uid, gid, pad;
   uint64_t start;  // the process's start time: a reused pid isn't the same process
 };
+#define MNT_N 32
+#define MNT_PATH RT_BIND_PATH
+struct mnt_ent {
+  int32_t used;  // set last when added, cleared first when removed
+  char target[MNT_PATH], source[MNT_PATH];  // clean guest paths
+};
 struct vmstate {
   uint32_t magic, version;
   uint64_t root_dev, root_ino;
@@ -55,6 +62,7 @@ struct vmstate {
   int32_t init_pid;  // the real pid of the VM's init (its pid 1), or 0
   struct own_ent own[OWN_N];
   struct cred_ent cred[CRED_N];
+  struct mnt_ent mnt[MNT_N];  // added after version 1's layout: a file from before reads as no mounts
 };
 
 static struct vmstate *V;
@@ -146,6 +154,7 @@ int rt_vm_boot(const char *root) {
   snprintf(p, sizeof p, "%s/dev/input", root);
   mkdir(p, 0755);
   memset(V->cred, 0, sizeof V->cred);
+  memset(V->mnt, 0, sizeof V->mnt);
   return 0;
 }
 
@@ -410,4 +419,79 @@ RT_NOSSP void rt_vm_peer_cred(long pid, unsigned *uid, unsigned *gid) {
     *uid = *gid = 0;
     pid = ppid;
   }
+}
+
+// ---- bind mounts ----------------------------------------------------------------
+// The VM's bind mounts: the guest directory (or file) `source` seen at guest
+// path `target`, both clean ("/a/b": no "//", "." or ".." components, no
+// trailing slash). Writers take the lock; readers don't, and an entry is
+// published by its `used` flag.
+RT_NOSSP static size_t plen(const char *s) {
+  size_t n = 0;
+  while (s[n]) n++;
+  return n;
+}
+RT_NOSSP static int peq(const char *a, const char *b) {
+  while (*a && *a == *b) a++, b++;
+  return *a == *b;
+}
+RT_NOSSP static void pcopy(char *d, const char *s, size_t n) {
+  while (n--) *d++ = *s++;
+}
+
+RT_NOSSP long rt_vm_bind(const char *source, const char *target) {
+  size_t s = plen(source), t = plen(target);
+  if (!V) return -ENOSYS;
+  if (s >= MNT_PATH || t >= MNT_PATH) return -ENAMETOOLONG;
+  lock();
+  struct mnt_ent *e = 0;
+  for (int i = 0; i < MNT_N; i++) {  // a mount on the same target replaces it
+    struct mnt_ent *c = &V->mnt[i];
+    if (__atomic_load_n(&c->used, __ATOMIC_ACQUIRE) ? peq(c->target, target) : !e) e = c;
+  }
+  if (!e) {
+    unlock();
+    return -ENOSPC;
+  }
+  __atomic_store_n(&e->used, 0, __ATOMIC_RELEASE);
+  pcopy(e->target, target, t + 1);
+  pcopy(e->source, source, s + 1);
+  __atomic_store_n(&e->used, 1, __ATOMIC_RELEASE);
+  unlock();
+  return 0;
+}
+
+RT_NOSSP long rt_vm_unbind(const char *target) {
+  if (!V) return -EINVAL;
+  long r = -EINVAL;
+  lock();
+  for (int i = 0; i < MNT_N; i++) {
+    struct mnt_ent *c = &V->mnt[i];
+    if (__atomic_load_n(&c->used, __ATOMIC_ACQUIRE) && peq(c->target, target)) {
+      __atomic_store_n(&c->used, 0, __ATOMIC_RELEASE);
+      r = 0;
+    }
+  }
+  unlock();
+  return r;
+}
+
+// The bind mount whose target p (a guest path) is in or at, the deepest one:
+// its source copied to src (cap bytes), and the length of p it covers; 0 if
+// none.
+RT_NOSSP size_t rt_vm_bound(const char *p, char *src, size_t cap) {
+  size_t best = 0;
+  if (!V) return 0;
+  for (int i = 0; i < MNT_N; i++) {
+    struct mnt_ent *c = &V->mnt[i];
+    if (!__atomic_load_n(&c->used, __ATOMIC_ACQUIRE)) continue;
+    size_t k = 0;
+    while (c->target[k] && c->target[k] == p[k]) k++;
+    if (c->target[k] || (p[k] && p[k] != '/') || k <= best) continue;
+    size_t s = plen(c->source);
+    if (s >= cap) continue;
+    pcopy(src, c->source, s + 1);
+    best = k;
+  }
+  return best;
 }
