@@ -243,11 +243,21 @@ final class FullVm {
       HttpURLConnection c = (HttpURLConnection) new URL(BASE + name).openConnection();
       c.setConnectTimeout(30_000);
       c.setReadTimeout(60_000);
+      // The zip's own bytes. Android's HTTP client asks for gzip by itself,
+      // also with a Range, and dl.google.com then serves the zip gzipped: the
+      // range counts in the gzip stream, which the client can't decode from
+      // the middle ("ID1ID2"). What's saved so far is the zip's own bytes.
+      c.setRequestProperty("Accept-Encoding", "identity");
       if (have > 0) c.setRequestProperty("Range", "bytes=" + have + "-");
       try {
         int code = c.getResponseCode();
         if (code == 200) have = 0;
         else if (code != 206) throw new IOException("HTTP " + code);
+        String range = c.getHeaderField("Content-Range");
+        if (code == 206 && (range == null || !range.startsWith("bytes " + have + "-"))) {
+          part.delete();  // not where we asked: start again
+          throw new IOException("the server resumed at " + range);
+        }
         long total = have + c.getContentLengthLong();
         try (InputStream in = c.getInputStream(); OutputStream o = new FileOutputStream(part, have > 0)) {
           byte[] buf = new byte[1 << 16];
