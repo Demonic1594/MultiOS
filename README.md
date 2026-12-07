@@ -76,9 +76,12 @@ targeting a current SDK (Termux targets an old one).
 1. From the same Artifacts list, download `multios-app-android-arm64` and
    unzip it (Files app, or `unzip` in Termux) to get `multios-test-arm64.apk`.
 2. Tap the APK to install it, allowing installs from that app if asked.
-   Play Protect may warn about an unknown app ("Install anyway"). Every CI
-   build is signed with a new test key, so uninstall the previous one (also
-   the older "MultiOS M1 test") before installing a newer one.
+   Play Protect may warn about an unknown app ("Install anyway"). A new
+   build installs over the previous one and keeps its data, the downloaded
+   Android image included: CI signs them all with one key it keeps in its
+   cache. If Android says "App not installed", the key changed (a build from
+   before that key, or none for 7 days, so GitHub dropped it): uninstall once
+   (also the older "MultiOS M1 test") and install again.
 3. Open **MultiOS tests**. It runs by itself (M1, M2, then M2b). Every check
    should say `PASS`, and the SELinux context near the top should be
    `u:r:untrusted_app:...`. Use **Share**, or send `Download/multios-app-out.txt`.

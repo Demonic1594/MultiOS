@@ -11,9 +11,12 @@
 #
 # Pinned SDK build-tools and platform are downloaded once (SHA-1 checked) into
 # $MOS_SDK_DIR (default build/android-sdk). Needs a JDK (javac, keytool).
-# The APK is signed with build/m1-test.keystore, created on first use: a
-# throwaway test key, so installing a build from another machine over this one
-# needs an uninstall first.
+# The APK is signed with $MOS_SIGNING_KEY (default build/signing/multios-test.p12),
+# created here if missing. CI keeps the phone build's key in its cache
+# (.github/workflows/ci.yml), so each new build installs over the previous one
+# and keeps the app's data, the downloaded Android image included. The key is
+# never committed: the repository is public. GitHub drops a cache unused for 7
+# days; the next build then has a new key and needs one uninstall.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=${1:?usage: ci/apk.sh arm64|x86_64}
@@ -74,14 +77,16 @@ javac -nowarn --release 11 -cp "$JAR" -d "$out/classes" $(find app/src -name '*.
 (cd "$out" && zip -q unsigned.apk "lib/$abi/libmosrun.so" "lib/$abi/libmosrender.so" "lib/$abi/libmosunpack.so")
 "$BT/zipalign" -f 4 "$out/unsigned.apk" "$out/aligned.apk"
 
-ks=build/m1-test.keystore
+ks=${MOS_SIGNING_KEY:-build/signing/multios-test.p12}
 if [ ! -f "$ks" ]; then
-  keytool -genkeypair -keystore "$ks" -storepass android -keypass android \
-    -alias m1test -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=MultiOS M1 test" 2>/dev/null
+  echo "no signing key at $ks: making a new one (this build won't install over older ones)"
+  mkdir -p "$(dirname "$ks")"
+  keytool -genkeypair -keystore "$ks" -storetype PKCS12 -storepass android -keypass android \
+    -alias multios-test -keyalg RSA -keysize 2048 -validity 18250 \
+    -dname "CN=MultiOS test" 2>/dev/null
 fi
-"$BT/apksigner" sign --ks "$ks" --ks-pass pass:android --ks-key-alias m1test \
+"$BT/apksigner" sign --ks "$ks" --ks-pass pass:android --ks-key-alias multios-test \
   --out "$apk" "$out/aligned.apk"
-"$BT/apksigner" verify "$apk"
+"$BT/apksigner" verify --print-certs "$apk" | grep "SHA-256"
 "$BT/aapt2" dump badging "$apk" | grep -E "^(package|minSdkVersion|targetSdkVersion|application-debuggable|native-code)"
 ls -la "$apk"

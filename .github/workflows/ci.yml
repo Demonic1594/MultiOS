@@ -182,6 +182,14 @@ jobs:
         with:
           path: build/android-sdk
           key: android-sdk-${{ hashFiles('ci/apk.sh') }}
+      # The phone app's signing key: made once, then kept here, so each build
+      # installs over the last one (and keeps the downloaded Android image).
+      # Never committed (the repository is public). No hashFiles: the key
+      # must outlive changes to ci/apk.sh.
+      - uses: actions/cache@v4
+        with:
+          path: build/signing
+          key: apk-signing-key-v1
       - name: Build the test app (arm64)
         run: ci/apk.sh arm64
       - uses: actions/upload-artifact@v4
