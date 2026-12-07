@@ -676,6 +676,34 @@ static void alarm_timers(void) {
   result(pc == 0, "a real-time thread, as Bluetooth makes its timer thread (CAP_SYS_NICE)", d);
 }
 
+// Shared memory as libcutils makes ashmem from a memfd (the VM sets
+// sys.use_memfd): made read-only (ASharedMemory_setProt) by sealing it
+// F_SEAL_FUTURE_WRITE. ashmem then refuses writable mappings, private ones
+// too, and WebView's Chromium tells a read-only region by that
+// (ashmem_get_prot_region tries one).
+static void shared_memory(void) {
+  char d[256];
+  long ps = sysconf(_SC_PAGESIZE);
+  int fd = (int)syscall(__NR_memfd_create, "mos-ashmem", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  int tr = fd >= 0 ? ftruncate(fd, ps) : -1;
+  void *rw = fd >= 0 ? mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  int before = rw != MAP_FAILED;
+  if (before) munmap(rw, (size_t)ps);
+  int seal = fd >= 0 ? fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) : -1;
+  errno = 0;
+  void *probe = fd >= 0 ? mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+  int probe_err = errno;
+  if (probe != MAP_FAILED) munmap(probe, (size_t)ps);
+  void *ro = fd >= 0 ? mmap(NULL, (size_t)ps, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+  if (ro != MAP_FAILED) munmap(ro, (size_t)ps);
+  snprintf(d, sizeof d, "memfd %s, size %d; writable private map before %d; seal %d; then writable private map %s, read-only map %d",
+           fd >= 0 ? "ok" : strerror(errno), tr, before, seal,
+           probe == MAP_FAILED ? strerror(probe_err) : "ok", ro != MAP_FAILED);
+  result(fd >= 0 && tr == 0 && before && seal == 0 && probe == MAP_FAILED && probe_err == EPERM && ro != MAP_FAILED,
+         "read-only shared memory, as libcutils seals it, refuses writable mappings as ashmem does", d);
+  if (fd >= 0) close(fd);
+}
+
 static int kernel(void) {
   char d[512], p1[256], p2[256], own[64], own2[64];
   uint64_t eff = caps(0), prm = caps(1), inh = caps(2);
@@ -785,6 +813,7 @@ static int kernel(void) {
   own_fds();
   in_child(guest_seccomp, NULL);
   alarm_timers();
+  shared_memory();
   return fails ? 1 : 0;
 }
 
@@ -988,6 +1017,101 @@ static long obj_get(const char *path) {
   memset(&a, 0, sizeof a);
   a.pathname = (uint64_t)(uintptr_t)path;
   return bpf_err(sys_bpf(BPF_OBJ_GET, &a));
+}
+
+// ---- a mount namespace of its own, as zygote isolates an app's data -------------
+// Zygote (Android 12, com_android_internal_os_Zygote.cpp): unshare, / made a
+// slave, then for webview_zygote (and apps with data isolation) a tmpfs on
+// /data/data, /data/user and /data/user_de, /data/user/0 made in it (where
+// init's bind mount was), and the app's own directories bound in. The child
+// does that on a directory here; its child must see the same, and the parent
+// none of it.
+static int count_entries(const char *dir) {
+  DIR *dp = opendir(dir);
+  if (!dp) return -1;
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(dp)))
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+  closedir(dp);
+  return n;
+}
+static void touch(const char *p) {
+  int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+  if (fd >= 0) close(fd);
+}
+static int ns_check(void) {
+  static const char dir[] = "/data/local/tmp/mos-ns", vsrc[] = "/data/local/tmp/mos-ns-v",
+                    bsrc[] = "/data/local/tmp/mos-ns-b", v[] = "/data/local/tmp/mos-ns/v",
+                    dd[] = "/data/local/tmp/mos-ns/d";
+  char d[768], c1[384] = "", c2[128] = "";
+  mkdir(dir, 0755);
+  mkdir(vsrc, 0755);
+  mkdir(bsrc, 0755);
+  mkdir(v, 0755);
+  touch("/data/local/tmp/mos-ns/a");
+  touch("/data/local/tmp/mos-ns-v/vf");
+  touch("/data/local/tmp/mos-ns-b/b");
+  // A mount of the VM's under the directory, as init's /data/data on /data/user/0.
+  int vb = mount(vsrc, v, NULL, MS_BIND, NULL);
+  int up[2], down[2];
+  if (pipe2(up, O_CLOEXEC) || pipe2(down, O_CLOEXEC)) return 1;
+  pid_t c = fork();
+  if (c == 0) {
+    char lt[64] = "";
+    int un = unshare(CLONE_NEWNS);
+    int sl = mount("rootfs", "/", NULL, MS_SLAVE | MS_REC, NULL);
+    int tm = mount("tmpfs", dir, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "uid=0,gid=0,mode=0751");
+    int n = count_entries(dir);
+    int sy = symlink("/data/data", v);  // zygote's /data/user/0
+    int sy_err = errno;
+    int mk = mkdir(dd, 0751);
+    int bm = mount(bsrc, dd, NULL, MS_BIND, NULL);
+    int b = access("/data/local/tmp/mos-ns/d/b", F_OK) == 0;
+    pid_t g = fork();
+    if (g == 0) {
+      ssize_t l = readlink(v, lt, sizeof lt - 1);
+      _exit(access("/data/local/tmp/mos-ns/d/b", F_OK) == 0 && l == 10 && !memcmp(lt, "/data/data", 10) ? 0 : 1);
+    }
+    int gs = -1;
+    waitpid(g, &gs, 0);
+    int len = snprintf(c1, sizeof c1,
+                       "unshare %d, / slave %d, tmpfs %d: %d entries; symlink where the VM's mount was %d%s%s, mkdir %d, "
+                       "bind in it %d: sees its file %d; its child sees the same %d",
+                       un, sl, tm, n, sy, sy ? "/" : "", sy ? strerror(sy_err) : "", mk, bm, b,
+                       WIFEXITED(gs) && WEXITSTATUS(gs) == 0);
+    if (write(up[1], c1, (size_t)len + 1) < 0) _exit(2);
+    char go;
+    if (read(down[0], &go, 1) != 1) _exit(2);
+    int um = umount2(dir, 0);
+    len = snprintf(c2, sizeof c2, "umount %d: the directory again %d (a: %d)", um,
+                   access("/data/local/tmp/mos-ns/a", F_OK) == 0 && access("/data/local/tmp/mos-ns/v/vf", F_OK) == 0,
+                   access("/data/local/tmp/mos-ns/a", F_OK) == 0);
+    if (write(up[1], c2, (size_t)len + 1) < 0) _exit(2);
+    _exit(un || sl || tm || n || sy || mk || bm || !b || !WIFEXITED(gs) || WEXITSTATUS(gs) || um ? 1 : 0);
+  }
+  if (read(up[0], c1, sizeof c1) <= 0) snprintf(c1, sizeof c1, "(the child said nothing)");
+  // Meanwhile, outside: the directory as it was.
+  int pa = access("/data/local/tmp/mos-ns/a", F_OK) == 0, pv = access("/data/local/tmp/mos-ns/v/vf", F_OK) == 0,
+      pd = access(dd, F_OK) == 0;
+  char go = 1;
+  if (write(down[1], &go, 1) != 1) return 1;
+  if (read(up[0], c2, sizeof c2) <= 0) snprintf(c2, sizeof c2, "(the child said nothing)");
+  int cs = -1;
+  waitpid(c, &cs, 0);
+  snprintf(d, sizeof d, "VM bind %d; child: %s; outside meanwhile: its file %d, the VM's mount %d, none of the child's %d; child: %s",
+           vb, c1, pa, pv, !pd, c2);
+  result(vb == 0 && WIFEXITED(cs) && WEXITSTATUS(cs) == 0 && pa && pv && !pd && strstr(c2, "again 1"),
+         "a mount namespace of its own, as zygote isolates an app's data (tmpfs, then its own mounts)", d);
+  umount2(v, 0);
+  unlink("/data/local/tmp/mos-ns-v/vf");
+  unlink("/data/local/tmp/mos-ns-b/b");
+  unlink("/data/local/tmp/mos-ns/a");
+  rmdir(v);
+  rmdir(dir);
+  rmdir(vsrc);
+  rmdir(bsrc);
+  return fails ? 1 : 0;
 }
 
 static int bpf_check(void) {
@@ -1466,6 +1590,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "asdev")) return asdev();
   if (argc == 2 && !strcmp(argv[1], "net")) return net();
   if (argc == 2 && !strcmp(argv[1], "bpf")) return bpf_check();
+  if (argc == 2 && !strcmp(argv[1], "ns")) return ns_check();
   if (argc == 2 && !strcmp(argv[1], "creds")) return creds();
   if (argc == 3 && !strcmp(argv[1], "kernel")) return kdir = argv[2], kernel();
   if (argc == 2 && !strcmp(argv[1], "kernel-after-exec")) return after_exec();

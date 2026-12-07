@@ -30,14 +30,15 @@ import java.util.concurrent.TimeUnit;
  * image, the overlay or mos-unpack changes; the zip stays for that.
  *
  * <p>The VM then boots with the renderer, its display in the app's window
- * with touch. Once it reports sys.boot_completed (or after a time limit) the
+ * with touch. Once it reports sys.boot_completed it opens a page in WebView
+ * and goes back to the home screen. Then (or after a time limit) the
  * app takes the guest's log: a summary goes to the output, the whole log to
  * Download/multios-full-logcat.txt, the last frame to files/full-vm.png. The
  * VM keeps running until {@link #stop()}.
  */
 final class FullVm {
   private static final String BASE = "https://dl.google.com/android/repository/sys-img/android/";
-  private static final long BOOT_LIMIT_MS = 360_000, AFTER_BOOT_MS = 45_000;
+  private static final long BOOT_LIMIT_MS = 360_000, AFTER_BOOT_MS = 45_000, WEBVIEW_MS = 25_000;
 
   private final Main main;
   private final VmDisplay display;
@@ -145,7 +146,29 @@ final class FullVm {
     main.line((booted ? "  [PASS] " : "  [FAIL] ") + "sys.boot_completed"
         + (booted ? "" : " (not within " + BOOT_LIMIT_MS / 1000 + " s)"));
     if (booted) SystemClock.sleep(AFTER_BOOT_MS);  // the launcher comes after boot_completed
+    if (booted && !stopping) webView();
     report();
+  }
+
+  /**
+   * A page in WebView: Settings' third-party licenses, which HTMLViewer shows. It takes
+   * webview_zygote (zygote's data isolation) and Chromium's sandboxed renderer (its shared
+   * memory checks). Then back to the home screen.
+   */
+  private void webView() throws Exception {
+    main.line("  opening a page in WebView (Settings' third-party licenses, shown by HTMLViewer)");
+    attach("/system/bin/am", "start", "-W", "-a", "android.settings.LICENSE");
+    SystemClock.sleep(WEBVIEW_MS);
+    String focus = "";
+    for (String l : attach("/system/bin/dumpsys", "window", "displays").split("\n")) {
+      if (l.contains("mCurrentFocus")) focus = l.trim();
+    }
+    boolean shown = focus.contains("com.android.htmlviewer");
+    main.line((shown ? "  [PASS] " : "  [FAIL] ") + "WebView shows the page (" + (focus.isEmpty() ? "no focus" : focus) + ")");
+    File png = new File(files, "full-webview.png");
+    display.saveLast(png);
+    if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-webview.png", "image/png"));
+    attach("/system/bin/input", "keyevent", "KEYCODE_HOME");
   }
 
   private void report() throws Exception {
@@ -165,7 +188,8 @@ final class FullVm {
     List<String> sqlite = new ArrayList<>();
     if (log.isFile()) {
       String[] keys = {"am_crash", "am_anr", "ANR in", "FATAL", "Fatal signal", "FatalError", "has died",
-        " F DEBUG", "Displayed ", "wm_on_resume_called", "boot_progress_", "beginning of crash"};
+        " F DEBUG", "Displayed ", "wm_on_resume_called", "boot_progress_", "beginning of crash",
+        "wrong protection mask", "WebViewZygoteInit"};
       String stackPid = null;
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(log),
           StandardCharsets.UTF_8))) {

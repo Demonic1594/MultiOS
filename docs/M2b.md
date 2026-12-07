@@ -344,7 +344,8 @@ full-tree boot is a manual experiment for now: the tree is about 3 GB.
   one phone will need a VM-level memory budget.
 - **ashmem ioctls.** With memfd in place of ashmem, code that makes ashmem
   ioctls itself, not through libcutils, fails (why Android 12 keeps memfd
-  off).
+  off). A read-only region refuses writable mappings, private ones too, as
+  ashmem's does (M4: WebView's Chromium checks it so).
 - **Guest seccomp filters** can't refuse a call that the runtime traps and
   carries out itself (an `open`, say): our trap comes first. Their kills
   and traps on other calls work as on a kernel.

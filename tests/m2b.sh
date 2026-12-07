@@ -205,6 +205,11 @@ same "a bind mount shows its source at the target until umount (as init's /data/
       mount -o bind $t/bs $t/bd && cat $t/bd/f && umount $t/bd && ls $t/bd | wc -l; rm -rf $t/bs $t/bd' 2>&1 |
      tr -s ' \n' '  ')" \
   "hi 0 "
+# A process's own mount namespace (zygote's: unshare, / a slave): its tmpfs
+# and binds are its own and its children's. webview_zygote stops without it.
+nsout=$(vm /data/local/tmp/mos-bindertest ns 2>&1)
+check "a mount namespace of its own, as zygote isolates an app's data (tmpfs, then its own mounts)" \
+  "$nsout" -F "[PASS] a mount namespace of its own"
 # init binds /linkerconfig/bootstrap on /linkerconfig in early-init: the VM's
 # programs link with the config that init's linkerconfig made from the tree.
 same "init's /linkerconfig/bootstrap on /linkerconfig: the VM links with the config init made" \

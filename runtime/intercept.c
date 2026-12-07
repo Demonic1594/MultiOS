@@ -386,6 +386,67 @@ RT_NOSSP static const char *proc_init(const char *rest, char *buf, size_t cap) {
   return buf;
 }
 
+// A mount namespace of the process's own (zygote's and its children's):
+// mounts made after unshare(CLONE_NEWNS) and once / is made slave or private
+// (zygote's mount("rootfs", "/", MS_SLAVE | MS_REC)) are this process's, and
+// its children's: kept here, in the runtime's memory, which a fork copies and
+// an exec keeps, as the kernel's namespace is. Before that, a process's
+// mounts are the VM's (owner.c), as init's are on its shared /. A mount here
+// hides the VM's on the same path and under it, as one mounted over them
+// does; the VM's mounts made later are still seen elsewhere, as through a
+// slave. A tmpfs is an empty directory of the VM's own (/.mos/ns, emptied
+// at boot) bound on the target: zygote isolates an app's data so (tmpfs on
+// /data/data, /data/user and /data/user_de, then /data/user/0 made in it),
+// and stops if it can't (webview_zygote). VirtualApp keeps its path
+// redirections per process the same way (IOUniformer: the list in the
+// process's memory, inherited on fork), set by its framework rather than
+// by the guest's own mounts.
+#define NS_N 16
+static int ns_state;  // 0: the VM's mounts; 1: unshared; 2: its own
+static struct {
+  int used;
+  char target[RT_BIND_PATH], source[RT_BIND_PATH];  // clean guest paths
+} ns_mnt[NS_N];
+// As rt_vm_bound, in the process's own mounts.
+RT_NOSSP static size_t ns_bound(const char *p, char *src, size_t cap) {
+  size_t best = 0;
+  if (ns_state != 2) return 0;
+  for (int i = 0; i < NS_N; i++) {
+    if (!__atomic_load_n(&ns_mnt[i].used, __ATOMIC_ACQUIRE)) continue;
+    const char *t = ns_mnt[i].target;
+    size_t k = 0;
+    while (t[k] && t[k] == p[k]) k++;
+    if (t[k] || (p[k] && p[k] != '/') || k <= best) continue;
+    size_t n = slen(ns_mnt[i].source);
+    if (n >= cap) continue;
+    mcopy(src, ns_mnt[i].source, n + 1);
+    best = k;
+  }
+  return best;
+}
+RT_NOSSP static long ns_bind(const char *source, const char *target) {
+  int e = -1;
+  for (int i = 0; i < NS_N; i++) {  // a mount on the same target replaces it
+    int used = __atomic_load_n(&ns_mnt[i].used, __ATOMIC_ACQUIRE);
+    if (used ? seq(ns_mnt[i].target, target) : e < 0) e = i;
+  }
+  if (e < 0) return -ENOSPC;
+  __atomic_store_n(&ns_mnt[e].used, 0, __ATOMIC_RELEASE);
+  mcopy(ns_mnt[e].target, target, slen(target) + 1);
+  mcopy(ns_mnt[e].source, source, slen(source) + 1);
+  __atomic_store_n(&ns_mnt[e].used, 1, __ATOMIC_RELEASE);
+  return 0;
+}
+RT_NOSSP static long ns_unbind(const char *target) {
+  long r = -EINVAL;
+  for (int i = 0; i < NS_N; i++)
+    if (__atomic_load_n(&ns_mnt[i].used, __ATOMIC_ACQUIRE) && seq(ns_mnt[i].target, target)) {
+      __atomic_store_n(&ns_mnt[i].used, 0, __ATOMIC_RELEASE);
+      r = 0;
+    }
+  return r;
+}
+
 // The VM's bind mounts (owner.c), on a path in the tree, in place: the part
 // of s in a mount's target becomes its source, again while that lands in
 // another one (init binds /data/data on /data/user/0, then /data/user on
@@ -401,7 +462,8 @@ RT_NOSSP static const char *proc_init(const char *rest, char *buf, size_t cap) {
 RT_NOSSP static int bind_path(char *s, size_t cap) {
   char src[RT_BIND_PATH];
   for (int hop = 0; hop < BIND_HOPS; hop++) {
-    size_t t = rt_vm_bound(s, src, sizeof src);
+    size_t t = ns_bound(s, src, sizeof src);  // the process's own first: they hide the VM's
+    if (!t) t = rt_vm_bound(s, src, sizeof src);
     if (!t) return 0;
     size_t k = slen(src), n = slen(s);
     int nested = k > t ? mequal(src, s, t) && src[t] == '/' : k < t && mequal(src, s, k) && s[k] == '/';
@@ -1449,9 +1511,13 @@ RT_NOSSP static long guest_filter(long nr, long a[6]) {
 // starts before the APEXes are up (keystore2 at late-fs) link with that
 // config. Its source is the tree's own directory, not a view through the
 // mount it replaces (init's default namespace binds /linkerconfig/default
-// on /linkerconfig). A bind of a directory on itself stays a no-op.
+// on /linkerconfig). A bind of a directory on itself stays a no-op. In a
+// namespace of the process's own (ns_state), binds and tmpfs mounts are its
+// own (ns_bind, ns_tmpfs).
 #define MS_REMOUNT_ 32
 #define MS_BIND_ 4096
+#define MS_PRIVATE_ (1 << 18)
+#define MS_SLAVE_ (1 << 19)
 // A clean guest path ("/a/b") in the tree: not /dev, /proc or /sys, no "//",
 // "." or ".." components, no trailing slash, shorter than the table's paths.
 RT_NOSSP static int bind_able(const char *p) {
@@ -1474,8 +1540,45 @@ RT_NOSSP static long target_stat(const char *target, char *b1) {
   return rt_syscall(__NR_newfstatat, AT_FDCWD, (long)m, (long)st, 0, 0, 0);
 }
 
+// A tmpfs in the process's own namespace: a new, empty directory in
+// /.mos/ns, bound on dst.
+RT_NOSSP static long ns_tmpfs(const char *dst, char *b1) {
+  static unsigned seqno;
+  char g[64] = "/.mos/ns";
+  size_t gl = 8;
+  if (G.root_len + sizeof g + 1 > BUFSZ) return -ENAMETOOLONG;
+  mcopy(b1, G.root, G.root_len);
+  mcopy(b1 + G.root_len, g, gl + 1);
+  rt_syscall(__NR_mkdirat, AT_FDCWD, (long)b1, 0711, 0, 0, 0);
+  unsigned long pid = (unsigned long)rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+  for (int tries = 0; tries < 64; tries++) {
+    char d[24];
+    int k = 0;
+    size_t o = gl;
+    g[o++] = '/';
+    for (unsigned long v = pid; v || !k; v /= 10) d[k++] = (char)('0' + v % 10);
+    while (k) g[o++] = d[--k];
+    g[o++] = '.';
+    for (unsigned long v = ++seqno; v || !k; v /= 10) d[k++] = (char)('0' + v % 10);
+    while (k) g[o++] = d[--k];
+    g[o] = 0;
+    mcopy(b1 + G.root_len, g, o + 1);
+    long r = rt_syscall(__NR_mkdirat, AT_FDCWD, (long)b1, 0751, 0, 0, 0);
+    if (r == -EEXIST) continue;  // a dead process's, with our pid
+    if (r) return r;
+    rt_syscall(__NR_fchmodat, AT_FDCWD, (long)b1, 0751, 0, 0, 0);
+    return ns_bind(g, dst);
+  }
+  return -EEXIST;
+}
+
 RT_NOSSP static long mount_call(const long a[6], char *b1, char *b2) {
-  const char *src = (const char *)a[0], *dst = (const char *)a[1];
+  const char *src = (const char *)a[0], *dst = (const char *)a[1], *type = (const char *)a[2];
+  if (ns_state == 1 && dst && seq(dst, "/") && (a[3] & (MS_SLAVE_ | MS_PRIVATE_))) ns_state = 2;
+  if (ns_state == 2 && type && seq(type, "tmpfs") && !(a[3] & (MS_REMOUNT_ | MS_BIND_)) && bind_able(dst)) {
+    long r = target_stat(dst, b1);
+    return r ? r : ns_tmpfs(dst, b1);
+  }
   if ((a[3] & MS_BIND_) && !(a[3] & MS_REMOUNT_) && bind_able(src) && bind_able(dst) && !seq(src, dst)) {
     struct stat ss, ds;
     size_t n = slen(src);
@@ -1490,13 +1593,19 @@ RT_NOSSP static long mount_call(const long a[6], char *b1, char *b2) {
     if (!r) r = rt_syscall(__NR_newfstatat, AT_FDCWD, (long)md, (long)&ds, 0, 0, 0);
     if (r) return r;
     if (S_ISDIR(ss.st_mode) != S_ISDIR(ds.st_mode)) return S_ISDIR(ss.st_mode) ? -ENOTDIR : -EISDIR;
-    return rt_vm_bind(src, dst);
+    return ns_state == 2 ? ns_bind(src, dst) : rt_vm_bind(src, dst);
   }
   return target_stat(dst, b1);
 }
 
+// In a namespace of its own, a process unmounts its own mounts; the VM's
+// stay (for everyone: hiding one in this namespace only is not done).
 RT_NOSSP static long umount_call(const char *target, char *b1) {
-  if (bind_able(target) && !rt_vm_unbind(target)) return 0;
+  if (ns_state == 2) {
+    if (bind_able(target) && !ns_unbind(target)) return 0;
+  } else if (bind_able(target) && !rt_vm_unbind(target)) {
+    return 0;
+  }
   return target_stat(target, b1);
 }
 
@@ -1524,6 +1633,24 @@ RT_NOSSP static long uname_call(const long a[6], char *b) {
     i = e + 1;
   }
   return 0;
+}
+
+// ashmem, as libcutils makes it from a memfd (the VM sets sys.use_memfd: it
+// has no /dev/ashmem): a region made read-only (ASharedMemory_setProt) is
+// sealed F_SEAL_FUTURE_WRITE, which refuses writable shared mappings but
+// not private ones. ashmem refuses both (EPERM), and code tells a read-only
+// region by that: Chromium's ashmem_get_prot_region tries a writable private
+// mapping of a region that isn't ashmem's (WebView's renderer stops if a
+// region it made read-only maps writable). The filter traps writable private
+// mappings of files; one of a memfd so sealed is refused, as by ashmem.
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#define F_SEAL_FUTURE_WRITE_ 0x10
+RT_NOSSP static int ashmem_ro(const long a[6]) {
+  if (!(a[2] & PROT_WRITE) || !(a[3] & MAP_PRIVATE) || (a[3] & MAP_ANONYMOUS)) return 0;
+  long seals = rt_syscall(__NR_fcntl, a[4], F_GET_SEALS, 0, 0, 0, 0);
+  return seals > 0 && (seals & F_SEAL_FUTURE_WRITE_);
 }
 
 RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
@@ -1610,6 +1737,7 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
     case __NR_mmap:
       if (a[3] & MAP_ANONYMOUS) break;
       a[4] = (long)(unsigned int)a[4];
+      if (ashmem_ro(a)) return -EPERM;
       return rt_binder_mmap(a);
     case __NR_close:
       return rt_binder_close((long)(unsigned int)a[0]);
@@ -1705,6 +1833,7 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
       break;
 #endif
     case __NR_unshare:
+      if ((a[0] & CLONE_NEWNS) && !ns_state) ns_state = 1;
       a[0] &= ~(long)NS_FLAGS;
       if (!a[0]) return 0;
       break;
@@ -2063,9 +2192,26 @@ int rt_intercept_install(const struct rt_guest *g) {
     }
     if (!cmds) RET(SECCOMP_RET_ALLOW);
   }
+  // mmap(): on the runtime's fds (binder), and writable private mappings of
+  // a file (ashmem_ro; fd -1 is anonymous).
+  {
+    uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
+    int fds = rt_binder_ctl >= 0;
+    JEQ(__NR_mmap, 0, (fds ? 2 : 0) + 7);
+    LD(ARG_LO(4));
+    if (fds) {
+      JGE(lo, 0, 1);               // below the range: on to the flags
+      JGE(hi, 0, TO_CHECK);        // in it: trap
+    }
+    JEQ(0xffffffffu, TO_ALLOW, 0);
+    LD(ARG_LO(2));
+    JSET(PROT_WRITE, 0, TO_ALLOW);
+    LD(ARG_LO(3));
+    JSET(MAP_ANONYMOUS, TO_ALLOW, 0);
+    JSET(MAP_PRIVATE, TO_CHECK, TO_ALLOW);
+  }
   if (rt_binder_ctl >= 0) {
     uint32_t lo = (uint32_t)rt_fd_base, hi = lo + RT_FD_SPAN;
-    fd_rule(b, __NR_mmap, 4, lo, hi);  // fd -1 (anonymous) is above the range
     fd_rule(b, __NR_close, 0, lo, hi);
     fd_rule(b, __NR_dup3, 1, lo, hi);
 #ifdef __x86_64__

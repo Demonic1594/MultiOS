@@ -129,6 +129,9 @@ int rt_vm_boot(const char *root) {
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
   snprintf(p, sizeof p, "%s/.mos/sysctl", root);
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  // The tmpfs mounts of processes' own namespaces (intercept.c: ns_tmpfs).
+  snprintf(p, sizeof p, "%s/.mos/ns", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
   // The VM's bpf objects and its bpffs (bpf.c): the kernel's memory.
   snprintf(p, sizeof p, "%s/.mos/bpf", root);
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
