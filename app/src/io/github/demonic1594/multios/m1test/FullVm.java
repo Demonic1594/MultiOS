@@ -48,11 +48,10 @@ final class FullVm {
   private volatile Process proc, logcat;
   private volatile boolean stopping;
   /**
-   * The guest's whole log, kept by a logcat in the VM as it comes (and rotated, at most twice
-   * this size), so it outlives "Stop VM": logd's buffers go with the VM.
+   * The guest's whole log, as a logcat in the VM prints it (its first this many bytes), so it
+   * outlives "Stop VM": logd's buffers go with the VM.
    */
-  private static final String LIVE_LOG = "data/local/tmp/mos-logcat.txt";
-  private static final int LIVE_LOG_KB = 16384;
+  private static final long LIVE_LOG_MAX = 32L << 20;
 
   FullVm(Main main, VmDisplay display, File files, String libDir) {
     this.main = main;
@@ -148,8 +147,7 @@ final class FullVm {
           seen[i] = true;
           main.line(String.format(Locale.ROOT, "  [INFO] %s at %.0f s", marks[i][2],
               (SystemClock.elapsedRealtime() - t0) / 1000.0));
-          // After post-fs-data (its /data/local/tmp); logd has run since init.
-          if (marks[i][2].equals("zygote")) startLiveLog();
+          if (marks[i][2].equals("zygote")) startLiveLog();  // logd has run since init
         }
       }
       if (seen[marks.length - 1]) {
@@ -181,24 +179,30 @@ final class FullVm {
       focus = focus();
       shown = focus.contains("com.android.htmlviewer");
     }
-    long took = SystemClock.elapsedRealtime() - t0;
+    String how = shown
+        ? String.format(Locale.ROOT, "HTMLViewer in front after %.0f s", (SystemClock.elapsedRealtime() - t0) / 1000.0)
+        : "HTMLViewer not in front within " + WEBVIEW_MS / 1000 + " s";
     if (shown) {
       // Then the page draws: a renderer that dies takes HTMLViewer with it.
       SystemClock.sleep(8000);
       focus = focus();
       shown = focus.contains("com.android.htmlviewer");
+      how += shown ? ", still 8 s later" : ", gone 8 s later";
     }
     if (stopping) {
       main.line("  [INFO] the VM was stopped during the WebView check: no result");
       return;
     }
-    main.line((shown ? "  [PASS] " : "  [FAIL] ") + "WebView shows the page"
-        + String.format(Locale.ROOT, " (HTMLViewer %s after %.0f s; %s)", shown ? "in front" : "not in front",
-            took / 1000.0, focus.isEmpty() ? "no focus" : focus));
+    main.line((shown ? "  [PASS] " : "  [FAIL] ") + "WebView shows the page (" + how + "; "
+        + (focus.isEmpty() ? "no focus" : focus) + ")");
     File png = new File(files, "full-webview.png");
     display.saveLast(png);
     if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-webview.png", "image/png"));
     attach("/system/bin/input", "keyevent", "KEYCODE_HOME");
+  }
+
+  private static String clip(String s, int n) {
+    return s == null ? "" : s.length() > n ? s.substring(0, n) + "..." : s;
   }
 
   /** The window manager's mCurrentFocus line ("" if none). */
@@ -209,36 +213,56 @@ final class FullVm {
     return "";
   }
 
+  /**
+   * Its standard output, not logcat -f: -f also lowers its own scheduling and writes a file in
+   * the VM, and on the phone that log came out empty.
+   */
   private void startLiveLog() {
+    File live = new File(vm, "live-logcat.txt");
+    live.delete();
     try {
-      new File(tree, LIVE_LOG).delete();
-      new File(tree, LIVE_LOG + ".1").delete();
-      logcat = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-b", "all",
-          "-v", "threadtime", "-f", "/" + LIVE_LOG, "-r", Integer.toString(LIVE_LOG_KB), "-n", "1")
-          .redirectErrorStream(true).redirectOutput(new File(vm, "logcat-out.txt")).start();
+      Process p = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-b", "all",
+          "-v", "threadtime").redirectError(new File(vm, "logcat-out.txt")).start();
+      logcat = p;
+      new Thread(() -> {
+        byte[] b = new byte[1 << 16];
+        long kept = 0;
+        try (InputStream in = p.getInputStream(); OutputStream o = new FileOutputStream(live)) {
+          for (int n; (n = in.read(b)) > 0; ) {
+            if (kept < LIVE_LOG_MAX) {
+              o.write(b, 0, n);
+              kept += n;
+            }
+          }
+        } catch (IOException ignored) {
+        }
+      }, "multios-live-log").start();
     } catch (IOException e) {
       main.line("  [INFO] no live log: " + e);
     }
   }
 
-  /** The live log (its rotated part first) into dest; false if there is none. */
+  /** The live log so far into dest; false if there is none. */
   private boolean liveLog(File dest) throws IOException {
-    File cur = new File(tree, LIVE_LOG), old = new File(tree, LIVE_LOG + ".1");
-    if (!cur.isFile()) return false;
-    try (OutputStream o = new FileOutputStream(dest)) {
-      for (File f : new File[] {old, cur}) {
-        if (!f.isFile()) continue;
-        try (InputStream in = new FileInputStream(f)) {
-          Main.copy(in, o);
-        }
-      }
+    File live = new File(vm, "live-logcat.txt");
+    if (!live.isFile()) return false;
+    try (InputStream in = new FileInputStream(live); OutputStream o = new FileOutputStream(dest)) {
+      Main.copy(in, o);
     }
     return true;
   }
 
   private void report() throws Exception {
     File log = new File(vm, "logcat.txt");
-    if (!liveLog(log) && proc.isAlive()) {
+    if (!liveLog(log) || log.length() == 0) {
+      Process l = logcat;
+      File said = new File(vm, "logcat-out.txt");
+      main.line("  [INFO] the live log is " + (new File(vm, "live-logcat.txt").isFile() ? "empty" : "missing") + "; its logcat "
+          + (l == null ? "never started" : l.isAlive() ? "is running" : "exited with status " + l.exitValue())
+          + (said.length() > 0 ? ", and said: " + clip(Main.readText(said).trim().replace("\n", " / "), 600)
+              : ", and said nothing"));
+    }
+    if (log.length() == 0 && proc.isAlive()) {
       Process p = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-d", "-b", "all")
           .redirectErrorStream(true).redirectOutput(log).start();
       if (!p.waitFor(60, TimeUnit.SECONDS)) p.destroy();
