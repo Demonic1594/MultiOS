@@ -219,6 +219,13 @@ same "init kept the staged APEX list (/apex/apex-info-list.xml: one entry per AP
   "$(vm /system/bin/grep -c '<apex-info ' /apex/apex-info-list.xml)" "$(ls -d "$G"/apex/*/ | wc -l | tr -d ' ')"
 check "...so the system's APEXes export their public libraries (namespace.com_android_i18n.visible)" \
   "$(cat "$G/linkerconfig/bootstrap/ld.config.txt" 2>&1)" -F "namespace.com_android_i18n.visible = true"
+# The VM's network interfaces and FUSE connections, as sysfs lists them
+# (docs/M4.md): an app may not list the host's, and netd (its traffic
+# controller) and vold (aborting FUSE connections) stop if they can't.
+same "the VM's /sys/class/net lists its loopback only, as netd reads it (lo: ifindex 1)" \
+  "$(vm /system/bin/sh -c 'ls /sys/class/net; cat /sys/class/net/lo/ifindex' 2>&1 | tr '\n' ' ')" "lo 1 "
+same "...and its /sys/fs/fuse/connections lists (none), as vold reads it" \
+  "$(vm /system/bin/sh -c 'ls -a /sys/fs/fuse/connections && echo listed' 2>&1 | tr '\n' ' ')" ". .. listed "
 log=$(cat "$G/.mos/kmsg" 2>&1)
 gone=$(printf '%s\n' "$log" | sed -n "s/.*Service 'apexd-bootstrap' (pid \([0-9]*\)) exited.*/\1/p" | head -1)
 if [ -n "$gone" ] && [ ! -e "$G/sys/fs/cgroup/uid_0/pid_$gone" ] &&

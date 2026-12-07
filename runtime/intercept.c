@@ -192,9 +192,11 @@ static const char guest_secontext[] = MB_SECCTX;
 // memory killer's parameters (with those
 // writable, lmkd takes its in-kernel path: it records the framework's
 // targets, as the memory pressure events it would otherwise need, PSI or
-// memcg, are closed to apps); an empty tracefs. See docs/M2b.md.
+// memcg, are closed to apps); an empty tracefs (docs/M2b.md); its network
+// interfaces and FUSE connections, which rt_vm_boot makes (owner.c,
+// docs/M4.md).
 static const char *const guest_sys[] = {SELINUXFS, "/sys/module/lowmemorykiller", "/sys/kernel/tracing", BPFFS,
-                                       "/sys/fs/cgroup"};
+                                       "/sys/fs/cgroup", "/sys/class/net", "/sys/fs/fuse/connections"};
 #define SELINUX_MAGIC 0xf97cff8cUL
 #define BPF_FS_MAGIC_ 0xcafe4a11UL
 

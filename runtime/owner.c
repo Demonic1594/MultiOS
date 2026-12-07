@@ -144,6 +144,36 @@ int rt_vm_boot(const char *root) {
   snprintf(p, sizeof p, "%s/sys/fs/cgroup", root);
   nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
   mkdir(p, 0755);
+  // Its network interfaces, as sysfs lists them: only its loopback. netd
+  // stops (after a minute's sleep, holding up system_server) when it can't
+  // list /sys/class/net, which an app's domain may not (docs/M4.md); the
+  // host's would give its interfaces away. The VM's own come with M5.
+  snprintf(p, sizeof p, "%s/sys/class", root);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/sys/class/net", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/sys/class/net/lo", root);
+  mkdir(p, 0755);
+  static const char *const lo[][2] = {
+    {"ifindex", "1\n"}, {"type", "772\n"}, {"mtu", "65536\n"}, {"flags", "0x9\n"},
+    {"address", "00:00:00:00:00:00\n"}, {"operstate", "unknown\n"}, {"carrier", "1\n"},
+  };
+  for (size_t i = 0; i < sizeof lo / sizeof *lo; i++) {
+    snprintf(p, sizeof p, "%s/sys/class/net/lo/%s", root, lo[i][0]);
+    int f = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (f >= 0) {
+      if (write(f, lo[i][1], strlen(lo[i][1])) < 0) {}
+      close(f);
+    }
+  }
+  // Its FUSE connections: none at boot. vold aborts them all when zygote
+  // restarts, and dies (an uncaught filesystem_error) if it can't list them.
+  snprintf(p, sizeof p, "%s/sys/fs/fuse", root);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/sys/fs/fuse/connections", root);
+  nftw(p, wipe_one, 16, FTW_DEPTH | FTW_PHYS);
+  mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/.mos/kmsg", root);
   int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   if (fd >= 0) close(fd);
