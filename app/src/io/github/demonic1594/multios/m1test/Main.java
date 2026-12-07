@@ -204,6 +204,7 @@ public class Main extends Activity {
     line("  " + getPackageName() + " " + pi.versionName + ", targetSdk "
         + getApplicationInfo().targetSdkVersion + ", ABI " + Build.SUPPORTED_ABIS[0]);
     line("  mos-run " + mosRun);
+    line("  " + cpuFeatures());
 
     // Unpack the guest tree once per install or update.
     String stamp = pi.versionName + "/" + pi.lastUpdateTime;
@@ -320,6 +321,29 @@ public class Main extends Activity {
       return "(a copy is in Download/, named " + name + " or similar)";
     } catch (Exception e) {
       return "(could not save a copy to Download: " + e + ")";
+    }
+  }
+
+  /**
+   * The phone's branch protection (BTI) and memory tagging (MTE), from our own aux vector
+   * (AT_HWCAP2): the VM's processes see neither (runtime/loader.c).
+   */
+  static String cpuFeatures() {
+    try (InputStream in = new FileInputStream("/proc/self/auxv")) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      copy(in, out);
+      java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(out.toByteArray()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      while (b.remaining() >= 16) {
+        long type = b.getLong(), val = b.getLong();
+        if (type == 26 /* AT_HWCAP2 */) {
+          return String.format(Locale.ROOT, "CPU: branch protection (BTI) %s, memory tagging (MTE) %s; the VM sees neither",
+              (val & (1L << 17)) != 0 ? "yes" : "no", (val & (1L << 18)) != 0 ? "yes" : "no");
+        }
+        if (type == 0) break;
+      }
+      return "CPU: no AT_HWCAP2";
+    } catch (IOException e) {
+      return "CPU: " + e;
     }
   }
 

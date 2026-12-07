@@ -576,12 +576,14 @@ static void own_fds(void) {
 // A filter of the guest's own (as minijail and zygote install): it decides
 // for the guest's calls (a trap reaches the guest's handler, an error comes
 // back), and the runtime's calls for the guest still work.
-static volatile int sys_trapped, sys_nr, sys_errno;
+static volatile int sys_trapped, sys_nr[2], sys_errno[2];
 static void on_sys(int sig, siginfo_t *si, void *uc) {
   (void)sig, (void)uc;
+  if (sys_trapped < 2) {
+    sys_nr[sys_trapped] = si->si_syscall;
+    sys_errno[sys_trapped] = si->si_errno;
+  }
   sys_trapped++;
-  sys_nr = si->si_syscall;
-  sys_errno = si->si_errno;
 }
 static void guest_seccomp(void *arg) {
   (void)arg;
@@ -595,6 +597,9 @@ static void guest_seccomp(void *arg) {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+    // Chromium's sandbox numbers its traps (the data), and its handler needs the number.
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getpgid, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 7),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_memfd_create, 0, 1),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -603,6 +608,7 @@ static void guest_seccomp(void *arg) {
   int nnp = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
   int in = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
   long pp = syscall(__NR_getppid);
+  syscall(__NR_getpgid, 0);
   errno = 0;
   long mf = syscall(__NR_memfd_create, "x", 0);
   int mf_err = errno;
@@ -610,15 +616,28 @@ static void guest_seccomp(void *arg) {
   FILE *st = fopen("/proc/self/stat", "r");
   char line[64] = "";
   if (st) fgets(line, sizeof line, st), fclose(st);
-  snprintf(d, sizeof d, "install %d/%d; getppid trapped %d (nr %d, data %d) -> %ld; memfd_create %ld/%s; "
-           "/proc/self/stat (the runtime's memfd) %s", nnp, in, sys_trapped, sys_nr, sys_errno, pp, mf,
-           strerror(mf_err), st ? "read" : strerror(errno));
-  result(nnp == 0 && in == 0 && sys_trapped == 1 && sys_nr == __NR_getppid && sys_errno == 0 && mf == -1 &&
-             mf_err == EACCES && st && line[0],
+  snprintf(d, sizeof d, "install %d/%d; trapped %d: getppid (nr %d, data %d) -> %ld, getpgid (nr %d, data %d); "
+           "memfd_create %ld/%s; /proc/self/stat (the runtime's memfd) %s", nnp, in, sys_trapped, sys_nr[0],
+           sys_errno[0], pp, sys_nr[1], sys_errno[1], mf, strerror(mf_err), st ? "read" : strerror(errno));
+  result(nnp == 0 && in == 0 && sys_trapped == 2 && sys_nr[0] == __NR_getppid && sys_errno[0] == 0 &&
+             sys_nr[1] == __NR_getpgid && sys_errno[1] == 7 && mf == -1 && mf_err == EACCES && st && line[0],
          "a seccomp filter of the guest's own: it decides for the guest, not for the runtime", d);
 }
 
 static void *rt_thread(void *arg) { return arg; }
+
+// Android 12's linker maps libraries with PROT_BTI where the CPU has branch
+// protection, which Chromium 91's sandbox (the image's WebView) refuses: the
+// VM's processes see a CPU without it, and without memory tagging.
+static void cpu_features(void) {
+#if defined(__aarch64__)
+  char d[96];
+  unsigned long h2 = getauxval(AT_HWCAP2);
+  snprintf(d, sizeof d, "AT_HWCAP2 %#lx: BTI %d, MTE %d", h2, !!(h2 & (1UL << 17)), !!(h2 & (1UL << 18)));
+  result(!(h2 & ((1UL << 17) | (1UL << 18) | (1UL << 22))),
+         "the guest's CPU has no branch protection or memory tagging, as Android 12's WebView expects", d);
+#endif
+}
 
 // AlarmManager's timers (system_server): a timerfd on each alarm clock, which
 // takes CAP_WAKE_ALARM; without them it falls back to a path that crashes
@@ -814,6 +833,7 @@ static int kernel(void) {
   in_child(guest_seccomp, NULL);
   alarm_timers();
   shared_memory();
+  cpu_features();
   return fails ? 1 : 0;
 }
 

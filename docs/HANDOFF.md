@@ -243,8 +243,10 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M4 is done (above). Left from it: WebView on the phone (built and
-   checked on the development machine); iptables, marks and
+1. M4 is done (above). Left from it: WebView on the phone (checked on
+   the development machine; on the phone the renderer died on Chromium
+   91's refusal of `PROT_BTI`, so the VM now hides BTI and MTE, see
+   `docs/M4.md`, "After the home screen: WebView"); iptables, marks and
    `/proc/sys/net` (2d); a zero-copy display path (B or C in `docs/M3.md`,
    "Step 4: Choices") when frame cost matters.
 2. M5 (DESIGN.md): the P0 features. Identity profiles, several VMs, and

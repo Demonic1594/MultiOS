@@ -1462,9 +1462,11 @@ RT_NOSSP static long rlimit_call(long nr, long a[6], char *b) {
 // sockets, the emulated files. Each gets a prefix that lets calls from our
 // stub through, as our own filter does (the kernel runs every filter and
 // takes the strictest answer, so the guest's still decides for the guest's
-// own calls). Its traps with no data of their own are marked, so on_sigsys
-// tells them from the app's filter's and delivers them to the guest.
-#define RT_GUEST_TRAP 0x4d47
+// own calls). Its traps are marked (the top bit of their data, which keeps
+// the rest: Chromium's sandbox numbers each of its traps there), so on_sigsys
+// tells them from the app's filter's and delivers them to the guest as the
+// kernel would.
+#define RT_GUEST_TRAP 0x8000
 #define GUEST_PREFIX 6
 RT_NOSSP static long guest_filter(long nr, long a[6]) {
   if (nr == __NR_prctl ? a[1] != SECCOMP_MODE_FILTER : a[0] != SECCOMP_SET_MODE_FILTER) return SYSCALL6(nr, a);
@@ -1486,7 +1488,8 @@ RT_NOSSP static long guest_filter(long nr, long a[6]) {
   f[5] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
   mcopy(f + GUEST_PREFIX, in.filter, (size_t)in.len * sizeof *f);
   for (int i = GUEST_PREFIX; i < in.len + GUEST_PREFIX; i++)
-    if (f[i].code == (BPF_RET | BPF_K) && f[i].k == SECCOMP_RET_TRAP) f[i].k |= RT_GUEST_TRAP;
+    if (f[i].code == (BPF_RET | BPF_K) && (f[i].k & 0xffff0000u) == SECCOMP_RET_TRAP)
+      f[i].k = SECCOMP_RET_TRAP | RT_GUEST_TRAP | (f[i].k & (RT_GUEST_TRAP - 1));
   out.len = (unsigned short)(in.len + GUEST_PREFIX);
   out.filter = f;
   long b[6] = {a[0], a[1], (long)&out, a[3], a[4], a[5]};
@@ -2042,8 +2045,8 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
   }
   if (si->si_errno != RT_TRAP_DATA) {  // trapped by a filter that isn't ours
     rt_n_foreign++;
-    if (si->si_errno == RT_GUEST_TRAP) {  // the guest's own (guest_filter): as the kernel would
-      si->si_errno = 0;
+    if (si->si_errno & RT_GUEST_TRAP) {  // the guest's own (guest_filter): as the kernel would
+      si->si_errno &= RT_GUEST_TRAP - 1;
       forward_sigsys(sig, si, ucv);
       return;
     }

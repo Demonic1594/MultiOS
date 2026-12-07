@@ -28,6 +28,9 @@
 #define STACK_SIZE RT_STACK_SIZE
 
 // ---- host auxv ----------------------------------------------------------------
+#define HWCAP2_BTI_ (1UL << 17)
+#define HWCAP2_MTE_ (1UL << 18)
+#define HWCAP2_MTE3_ (1UL << 22)
 struct auxv_pair { unsigned long type, val; };
 static struct auxv_pair host_auxv[64];
 static int n_host_auxv;
@@ -260,6 +263,16 @@ RT_NOSSP void *rt_build_stack(const struct rt_image *exe, const struct rt_image 
       case AT_EXECFN: case AT_RANDOM: case AT_PLATFORM: case AT_SECURE: case AT_FLAGS:
       case AT_EXECFD: case AT_UID: case AT_EUID: case AT_GID: case AT_EGID:
         continue;  // replaced below
+#if defined(__aarch64__)
+      case AT_HWCAP2:
+        // Without branch protection (BTI) and memory tagging (MTE), as the
+        // phones Android 12 shipped on: its linker then maps libraries with
+        // PROT_BTI, which the sandbox of the image's WebView (Chromium 91)
+        // refuses (it allows them from 94), so every page's renderer died.
+        aux[n] = host_auxv[i];
+        aux[n++].val &= ~(HWCAP2_BTI_ | HWCAP2_MTE_ | HWCAP2_MTE3_);
+        break;
+#endif
       default:
         aux[n++] = host_auxv[i];
     }
