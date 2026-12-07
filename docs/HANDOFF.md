@@ -243,11 +243,12 @@ Full design: `docs/DESIGN.md`.
 - Known ceiling: Play Integrity device verdict will fail; apps requiring it won't run.
 
 ## Next
-1. M4 is done (above). Left from it: WebView on the phone (works on the
-   development machine; the VM hides BTI and MTE, and carries out ashmem's
-   read-only seal that Chromium 91 refuses, see `docs/M4.md`, "After the
-   home screen: WebView"; the Full VM report lists calls other seccomp
-   filters trapped); iptables, marks and
+1. M4 is done (above), and WebView works on the phone (the VM hides BTI
+   and MTE, and carries out ashmem's read-only seal that Chromium 91
+   refuses, see `docs/M4.md`, "After the home screen: WebView"; the Full
+   VM report lists calls other seccomp filters trapped). Left from it: the
+   kernel time zone and `syslog` (the phone's app filter refuses both),
+   iptables, marks and
    `/proc/sys/net` (2d); a zero-copy display path (B or C in `docs/M3.md`,
    "Step 4: Choices") when frame cost matters.
 2. M5 (DESIGN.md): the P0 features. Identity profiles, several VMs, and
