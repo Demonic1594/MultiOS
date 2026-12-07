@@ -89,7 +89,7 @@ static const int trapped[] = {
 #ifdef __NR_renameat
   __NR_renameat,
 #endif
-  __NR_truncate, __NR_chdir, __NR_chroot, __NR_statfs, __NR_acct,
+  __NR_truncate, __NR_fchmod, __NR_chdir, __NR_chroot, __NR_statfs, __NR_acct,
   __NR_getxattr, __NR_lgetxattr, __NR_setxattr, __NR_lsetxattr,
   __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
   __NR_execve, __NR_execveat,
@@ -476,6 +476,18 @@ RT_NOSSP static int bind_path(char *s, size_t cap) {
   return 0;
 }
 
+// The read-only partitions of the image. With a shared tree (mos-run -s),
+// several VMs use one copy of them, and each VM's root holds the rest: its
+// data, /dev, /.mos and the like (docs/M5.md).
+static const char *const sys_parts[] = {
+  "/system", "/system_ext", "/product", "/vendor", "/vendor_dlkm", "/odm", "/odm_dlkm", "/apex",
+};
+RT_NOSSP int rt_is_sys_path(const char *p) {
+  for (size_t i = 0; i < sizeof sys_parts / sizeof *sys_parts; i++)
+    if (has_prefix(p, sys_parts[i])) return 1;
+  return 0;
+}
+
 RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int virt) {
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
@@ -513,6 +525,13 @@ guest:;
   mcopy(buf + G.root_len, pre, a);
   mcopy(buf + G.root_len + a, rest, n + 1);
   if (!a && bind_path(buf + G.root_len, cap - G.root_len)) return NULL;
+  if (!a && G.sys_len && rt_is_sys_path(buf + G.root_len)) {  // from the shared tree
+    size_t g = slen(buf + G.root_len);
+    if (G.sys_len + g + 1 > cap) return NULL;
+    if (G.sys_len < G.root_len) mmove_down(buf + G.sys_len, buf + G.root_len, g + 1);
+    else for (size_t i = g + 1; i--;) buf[G.sys_len + i] = buf[G.root_len + i];
+    mcopy(buf, G.sys, G.sys_len);
+  }
   return buf;
 }
 
@@ -523,8 +542,10 @@ const char *rt_map_path(const char *p, char *buf, size_t cap) { return map_path(
 // Host path -> guest path, in place, for results the kernel hands back
 // (readlink targets, getcwd). Paths outside the guest root are left as is.
 RT_NOSSP long rt_unmap_path(char *s, long len) {
-  long r = (long)G.root_len;
-  if (len < r || !mequal(s, G.root, (size_t)r) || (len > r && s[r] != '/')) return len;
+  long r = (long)G.sys_len;
+  if (!r || len < r || !mequal(s, G.sys, (size_t)r) || (len > r && s[r] != '/')) r = (long)G.root_len;
+  if (len < r || !mequal(s, r == (long)G.root_len ? G.root : G.sys, (size_t)r) || (len > r && s[r] != '/'))
+    return len;
   if (len == r) { s[0] = '/'; return 1; }
   mmove_down(s, s + r, (size_t)(len - r));
   return len - r;
@@ -702,6 +723,20 @@ RT_NOSSP static int put_dec(char *o, unsigned long v) {
   while (k) o[n++] = d[--k];
   return n;
 }
+RT_NOSSP static int put_hex(char *o, unsigned long v) {
+  char d[16];
+  int k = 0, n = 0;
+  do d[k++] = "0123456789abcdef"[v & 15]; while ((v >>= 4) && k < (int)sizeof d);
+  o[n++] = '0';
+  o[n++] = 'x';
+  while (k) o[n++] = d[--k];
+  return n;
+}
+RT_NOSSP static int put_str(char *o, const char *s) {
+  size_t n = slen(s);
+  mcopy(o, s, n);
+  return (int)n;
+}
 RT_NOSSP static int line_is(const char *l, long len, const char *key) {
   long k = (long)slen(key);  // "<key>:\t"
   return len > k + 1 && mequal(l, key, (size_t)k) && l[k] == ':' && l[k + 1] == '\t';
@@ -861,17 +896,38 @@ RT_NOSSP static int is_proc_fd_dir(long fd, char *b) {
   }
   return 0;
 }
+// With a shared tree, the VM's root links the partitions' names to it (the
+// kernel follows those links for a relative path from /, or /bin and /etc);
+// a listing of / shows them as the directories they are on a device.
+RT_NOSSP static int is_sys_link(const char *d) {
+  if ((unsigned char)d[DIRENT_RECLEN + 2] != DT_LNK) return 0;
+  for (size_t i = 0; i < sizeof sys_parts / sizeof *sys_parts; i++)
+    if (seq(d + DIRENT_NAME, sys_parts[i] + 1)) return 1;
+  return 0;
+}
+RT_NOSSP static int is_root_fd(long fd, char *b) {
+  char p[40];
+  p[put_str(p, "/proc/self/fd/") + put_dec(p + 14, (unsigned long)(unsigned int)fd)] = 0;
+  long n = rt_syscall(__NR_readlinkat, AT_FDCWD, (long)p, (long)b, BUFSZ - 1, 0, 0);
+  return n == (long)G.root_len && mequal(b, G.root, G.root_len);
+}
 RT_NOSSP static long getdents_call(long a[6], char *b) {
   for (;;) {
-    long n = SYSCALL6(__NR_getdents64, a), off, o = 0, hit = 0;
+    long n = SYSCALL6(__NR_getdents64, a), off, o = 0, hit = 0, lnk = 0;
     if (n <= 0) return n;
     char *d = (char *)a[1];
     unsigned short len;
-    for (off = 0; off < n && !hit; off += len) {
+    for (off = 0; off < n; off += len) {
       mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
       if (!len) return n;
-      hit = rt_fd_name(d + off + DIRENT_NAME);
+      hit |= rt_fd_name(d + off + DIRENT_NAME);
+      lnk |= G.sys_len && is_sys_link(d + off);
     }
+    if (lnk && is_root_fd(a[0], b))
+      for (off = 0; off < n; off += len) {
+        mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
+        if (is_sys_link(d + off)) d[off + DIRENT_RECLEN + 2] = (char)DT_DIR;
+      }
     if (!hit || !is_proc_fd_dir(a[0], b)) return n;
     for (off = 0; off < n; off += len) {
       mcopy(&len, d + off + DIRENT_RECLEN, sizeof len);
@@ -1017,6 +1073,147 @@ RT_NOSSP static long pipe_open(long flags, char *b);
 RT_NOSSP static int is_input_path(const char *p);
 RT_NOSSP static long input_open(const char *m, long flags, char *b);
 
+// The shared tree's partitions are read-only for the VMs on it, as on a
+// device, where they are read-only mounts: a call that would change a file
+// or directory there fails with EROFS, and a hard link or a rename between
+// the shared tree and the VM's own files with EXDEV, as between two mounts.
+// (Without this, the guest's root could change the files of every VM.) What
+// counts is where the kernel would land, not the name: the VM's root links
+// its partitions' names to the shared tree, and /etc, /bin and /init to
+// places in them, and a relative path, or a symlink the guest made, can lead
+// there too. So unless the name already says it, the entry is opened with
+// O_PATH (through a symlink at its end if the call follows one), or its
+// directory if it doesn't exist yet, and the kernel's path for it decides.
+// A dangling symlink the call would create through counts by its target.
+// (The writes init redirects to the VM's own files, the APEX list, aren't
+// writes there.)
+RT_NOSSP static int in_sys_host(const char *h) {
+  return h && mequal(h, G.sys, G.sys_len) && (h[G.sys_len] == '/' || !h[G.sys_len]);
+}
+RT_NOSSP static int sys_fd(long fd) {
+  char p[40], t[RT_ROOT_MAX + 2];
+  int n = (int)fd == AT_FDCWD ? put_str(p, "/proc/self/cwd")
+                              : put_str(p, "/proc/self/fd/") + put_dec(p + 14, (unsigned long)(unsigned int)fd);
+  p[n] = 0;
+  long k = rt_syscall(__NR_readlinkat, AT_FDCWD, (long)p, (long)t, sizeof t - 1, 0, 0);
+  if (k <= 0) return 0;
+  t[k] = 0;
+  return in_sys_host(t);
+}
+RT_NOSSP static int sys_opened(long dirfd, const char *m, long flags) {
+  long fd = rt_syscall(__NR_openat, dirfd, (long)m, O_PATH | O_CLOEXEC | flags, 0, 0, 0);
+  if (fd < 0) return -1;
+  int r = sys_fd(fd);
+  rt_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+  return r;
+}
+RT_NOSSP static int sys_at(long dirfd, long path, char *b, int follow) {
+  if (!path) return sys_fd(dirfd);
+  const char *m = map_path((const char *)path, b, BUFSZ, 1);
+  if (!m || !*m) return 0;  // the call itself says ENAMETOOLONG or ENOENT
+  if (m[0] == '/' && in_sys_host(m)) return 1;
+  int r = sys_opened(dirfd, m, follow ? 0 : O_NOFOLLOW);
+  if (r >= 0) return r;
+  if (follow) {  // a dangling symlink?
+    char t[RT_ROOT_MAX + 2];
+    long k = rt_syscall(__NR_readlinkat, dirfd, (long)m, (long)t, sizeof t - 1, 0, 0);
+    if (k > 0 && t[0] == '/') {
+      t[k] = 0;
+      if (in_sys_host(t)) return 1;
+    }
+  }
+  size_t k = slen(m);
+  while (k > 1 && m[k - 1] == '/') k--;
+  while (k && m[k - 1] != '/') k--;
+  if (!k) return sys_fd(dirfd);
+  if (m != b) mcopy(b, m, k);
+  b[k] = 0;
+  return sys_opened(dirfd, b, O_DIRECTORY) > 0;
+}
+// Two paths (rename, link): EROFS within the shared tree, EXDEV between it
+// and the VM's files.
+RT_NOSSP static long sys_two(long d1, long p1, long d2, long p2, int follow1, char *b) {
+  int s1 = sys_at(d1, p1, b, follow1), s2 = sys_at(d2, p2, b, 0);
+  return s1 && s2 ? -EROFS : s1 || s2 ? -EXDEV : 0;
+}
+static const char apex_list[] = "/apex/apex-info-list.xml";
+RT_NOSSP static int is_apex_list(const char *p) { return p && p[0] == '/' && seq(strip_lead(p), apex_list); }
+#define OPEN_WRITES(f) (((f) & O_ACCMODE) != O_RDONLY || ((f) & (O_CREAT | O_TRUNC)))
+#define OPEN_FOLLOWS(f) (!((f) & O_NOFOLLOW) && ((f) & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL))
+// An open that would write there. O_CREAT alone, of a file that is there
+// already, opens it, as on a read-only mount (iptables opens the image's
+// /system/etc/xtables.lock so).
+RT_NOSSP static int sys_open(long dirfd, long path, long f, char *b) {
+  if (!OPEN_WRITES(f) || is_apex_list((const char *)path)) return 0;
+  int follow = OPEN_FOLLOWS(f);
+  if (!sys_at(dirfd, path, b, follow)) return 0;
+  if ((f & O_ACCMODE) != O_RDONLY || (f & O_TRUNC)) return 1;
+  const char *m = map_path((const char *)path, b, BUFSZ, 1);
+  return m && sys_opened(dirfd, m, follow ? 0 : O_NOFOLLOW) < 0;
+}
+RT_NOSSP static long sys_write(long nr, const long a[6], char *b) {
+  if (!G.sys_len) return 0;
+  int ro = 0;
+  switch (nr) {
+    case __NR_openat: ro = sys_open(a[0], a[1], a[2], b); break;
+#ifdef __NR_openat2
+    case __NR_openat2: ro = sys_open(a[0], a[1], a[2] ? *(const long *)a[2] : 0, b); break;
+#endif
+    case __NR_mkdirat: case __NR_mknodat: case __NR_unlinkat:
+      ro = sys_at(a[0], a[1], b, 0);
+      break;
+    case __NR_fchmodat:
+#ifdef __NR_fchmodat2
+    case __NR_fchmodat2:
+#endif
+      ro = sys_at(a[0], a[1], b, nr == __NR_fchmodat || !(a[3] & AT_SYMLINK_NOFOLLOW));
+      break;
+    case __NR_fchownat: ro = sys_at(a[0], a[1], b, !(a[4] & AT_SYMLINK_NOFOLLOW)); break;
+    case __NR_utimensat:  // a NULL path: the fd itself
+      ro = sys_at(a[0], a[1], b, !(a[3] & AT_SYMLINK_NOFOLLOW));
+      break;
+    case __NR_faccessat:
+#ifdef __NR_faccessat2
+    case __NR_faccessat2:
+#endif
+      ro = (a[2] & W_OK) && sys_at(a[0], a[1], b, 1);
+      break;
+    case __NR_symlinkat: ro = sys_at(a[1], a[2], b, 0); break;
+#ifdef __NR_renameat
+    case __NR_renameat:
+#endif
+    case __NR_renameat2:
+      return sys_two(a[0], a[1], a[2], a[3], 0, b);
+    case __NR_linkat:
+      return sys_two(a[0], a[1], a[2], a[3], (a[4] & AT_SYMLINK_FOLLOW) != 0, b);
+    case __NR_setxattr: case __NR_removexattr: case __NR_truncate:
+      ro = sys_at(AT_FDCWD, a[0], b, 1);
+      break;
+    case __NR_lsetxattr: case __NR_lremovexattr:
+      ro = sys_at(AT_FDCWD, a[0], b, 0);
+      break;
+    case __NR_fchmod: case __NR_fchown: case __NR_fsetxattr: case __NR_fremovexattr:
+      ro = sys_fd(a[0]);
+      break;
+#ifdef __x86_64__
+    case __NR_open: ro = sys_open(AT_FDCWD, a[0], a[1], b); break;
+    case __NR_creat: ro = sys_open(AT_FDCWD, a[0], O_CREAT | O_WRONLY | O_TRUNC, b); break;
+    case __NR_access: ro = (a[1] & W_OK) && sys_at(AT_FDCWD, a[0], b, 1); break;
+    case __NR_chmod: case __NR_chown: case __NR_utime: case __NR_utimes:
+      ro = sys_at(AT_FDCWD, a[0], b, 1);
+      break;
+    case __NR_mkdir: case __NR_mknod: case __NR_rmdir: case __NR_unlink: case __NR_lchown:
+      ro = sys_at(AT_FDCWD, a[0], b, 0);
+      break;
+    case __NR_futimesat: ro = sys_at(a[0], a[1], b, 1); break;
+    case __NR_symlink: ro = sys_at(AT_FDCWD, a[1], b, 0); break;
+    case __NR_rename: return sys_two(AT_FDCWD, a[0], AT_FDCWD, a[1], 0, b);
+    case __NR_link: return sys_two(AT_FDCWD, a[0], AT_FDCWD, a[1], 0, b);
+#endif
+  }
+  return ro ? -EROFS : 0;
+}
+
 // open/openat/creat: the emulated files first, then the mapped path. A
 // non-root guest process owns what it creates (owner.c).
 // The tree's APEXes are activated before a boot: staging flattens each into
@@ -1028,8 +1225,6 @@ RT_NOSSP static long input_open(const char *m, long flags, char *b);
 // exports its public libraries (libnativeloader then can't find the ART
 // namespace and zygote aborts). Writes to the list go to a VM file instead,
 // and readers keep the staged list.
-static const char apex_list[] = "/apex/apex-info-list.xml";
-RT_NOSSP static int is_apex_list(const char *p) { return p && p[0] == '/' && seq(strip_lead(p), apex_list); }
 
 RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode, char *b) {
   if (is_apex_list(path) && ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))))
@@ -1659,6 +1854,8 @@ RT_NOSSP static int ashmem_ro(const long a[6]) {
 RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
   char b1[BUFSZ], b2[BUFSZ];
   const char *m;
+  long ro = sys_write(nr, a, b1);
+  if (ro) return ro;
 #define MAP(i, buf)                                                     \
   do {                                                                  \
     m = map_path((const char *)a[i], buf, BUFSZ, 1);                    \
@@ -2025,20 +2222,6 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
 static long note_pid;
 static int note_n;
 static unsigned note_key[NOTE_MAX];
-RT_NOSSP static int put_hex(char *o, unsigned long v) {
-  char d[16];
-  int k = 0, n = 0;
-  do d[k++] = "0123456789abcdef"[v & 15]; while ((v >>= 4) && k < (int)sizeof d);
-  o[n++] = '0';
-  o[n++] = 'x';
-  while (k) o[n++] = d[--k];
-  return n;
-}
-RT_NOSSP static int put_str(char *o, const char *s) {
-  size_t n = slen(s);
-  mcopy(o, s, n);
-  return (int)n;
-}
 RT_NOSSP static void note_trap(const char *who, const siginfo_t *si, unsigned data, ucontext_t *uc) {
   long pid = rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
   if (pid != note_pid) note_pid = pid, note_n = 0;  // a new process (fork copies the table)

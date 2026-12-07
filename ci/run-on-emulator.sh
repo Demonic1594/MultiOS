@@ -22,7 +22,7 @@ grep -q 'RESULT: PASS' build/emulator-output.txt
 d=/data/local/tests/m1
 adb shell "rm -rf $d && mkdir -p $d/guest"
 adb push build/mos-run-android-x86_64 $d/mos-run
-adb push build/guest-x86_64.tar.gz tests/m1.sh tests/m2.sh tests/m2b.sh build/mos-bindertest-android-x86_64 $d/
+adb push build/guest-x86_64.tar.gz tests/m1.sh tests/m2.sh tests/m2b.sh tests/m5.sh build/mos-bindertest-android-x86_64 $d/
 adb shell "cd $d && chmod 755 mos-run && tar -xzf guest-x86_64.tar.gz -C guest"
 adb shell "cd $d && sh m1.sh ./mos-run ./guest" | tee build/emulator-m1-output.txt
 grep -q 'RESULT: PASS' build/emulator-m1-output.txt
@@ -30,8 +30,10 @@ adb shell "cd $d && sh m2.sh ./mos-run ./guest ./mos-bindertest-android-x86_64" 
 grep -q 'RESULT: PASS' build/emulator-m2-output.txt
 adb shell "cd $d && sh m2b.sh ./mos-run ./guest ./mos-bindertest-android-x86_64" | tee build/emulator-m2b-output.txt
 grep -q 'RESULT: PASS' build/emulator-m2b-output.txt
+adb shell "cd $d && sh m5.sh ./mos-run ./guest" | tee build/emulator-m5-output.txt
+grep -q 'RESULT: PASS' build/emulator-m5-output.txt
 
-# M1, M2 and M2b again, from inside an ordinary app targeting SDK 37: SELinux
+# M1, M2, M2b and M5 again, from inside an ordinary app targeting SDK 37: SELinux
 # domain untrusted_app (may map its files executable, may not execve them) and
 # the app seccomp filter, the way MultiOS itself will run.
 pkg=io.github.demonic1594.multios.m1test
@@ -57,7 +59,7 @@ adb exec-out run-as "$pkg" cat files/display.png >build/emulator-app-display.png
 adb shell run-as "$pkg" cat files/test-out.txt 2>/dev/null | tr -d '\r' | tee build/emulator-app-output.txt || true
 touch_ok=1
 grep -qE 'touches from the app.s window the guest read meanwhile: [1-9]' build/emulator-app-output.txt || touch_ok=0
-if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 4 ] || [ "$touch_ok" != 1 ]; then
+if [ "$status" != 0 ] || [ "$(grep -c 'RESULT: PASS' build/emulator-app-output.txt)" != 5 ] || [ "$touch_ok" != 1 ]; then
   [ "$touch_ok" = 1 ] || echo "the guest read no touch from the app's window"
   echo "app test failed (exit status '${status:-none}'); logcat:"
   adb logcat -d -s MultiOS:V AndroidRuntime:E | tail -80

@@ -218,6 +218,7 @@ public class Main extends Activity {
       copyAsset("m1.sh", new File(work, "m1.sh"));
       copyAsset("m2.sh", new File(work, "m2.sh"));
       copyAsset("m2b.sh", new File(work, "m2b.sh"));
+      copyAsset("m5.sh", new File(work, "m5.sh"));
       copyAsset("mos-bindertest", bindertest);
       exec("/system/bin/tar", "-xzf", tgz.getPath(), "-C", guest.getPath());
       tgz.delete();
@@ -232,6 +233,7 @@ public class Main extends Activity {
       {"m2b.sh", "", "m2b.sh", mosRun, guest.getPath(), bindertest.getPath()},
       {"m2b.sh with the renderer (mos-render)", mosRender, "m2b.sh", mosRun, guest.getPath(),
         bindertest.getPath()},
+      {"m5.sh", "", "m5.sh", mosRun, guest.getPath()},
     };
     for (String[] t : tests) {
       String[] cmd = new String[t.length - 1];

@@ -38,10 +38,12 @@
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: mos-run -r GUEST_ROOT [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
+          "usage: mos-run -r GUEST_ROOT [-s SYSTEM_TREE] [-b [-g RENDERER]|-a] [-C DIR] [-e NAME=VALUE]... [-0 ARGV0] [-v] PROGRAM [ARG]...\n"
           "       mos-run -I GUEST_ROOT LINE...   (the VM's touchscreen: d ID X Y, m ID X Y, u ID, c; w MS waits)\n"
           "       mos-run -N   (may this process make a user namespace, and a pid namespace in it?)\n"
           "  -r ROOT   guest root directory (default: $MOS_GUEST_ROOT)\n"
+          "  -s TREE   take the read-only partitions (/system, /vendor, /apex, ...) from\n"
+          "            TREE, shared by several VMs, and the rest from ROOT (docs/M5.md)\n"
           "  -b        boot: PROGRAM is the VM's init (fresh /dev and process table)\n"
           "  -g PROG   with -b: the VM's renderer (a host program: mos-render)\n"
           "  -a        attach: run PROGRAM in the VM running in ROOT (booted with -b)\n"
@@ -59,11 +61,21 @@ static void die(const char *fmt, const char *a, const char *b) {
   exit(127);
 }
 
-static char root[RT_ROOT_MAX];
-static size_t root_len;
+static char root[RT_ROOT_MAX], sys[RT_ROOT_MAX];
+static size_t root_len, sys_len;
 
 static void host_path(char *out, size_t cap, const char *guest) {
-  if ((size_t)snprintf(out, cap, "%s%s", root, guest) >= cap) die("path too long: %s%s", guest, "");
+  const char *top = sys_len && rt_is_sys_path(guest) ? sys : root;
+  if ((size_t)snprintf(out, cap, "%s%s", top, guest) >= cap) die("path too long: %s%s", guest, "");
+}
+
+// A host directory, resolved, for -r and -s.
+static size_t tree_arg(const char *what, const char *arg, char *out) {
+  char buf[PATH_MAX];
+  if (!realpath(arg, buf)) die("%s: %s", arg, strerror(errno));
+  if (strlen(buf) + 2 >= RT_ROOT_MAX) die("%s path too long: %s", what, buf);
+  strcpy(out, buf);
+  return strlen(out);
 }
 
 // ---- guest environment ------------------------------------------------------
@@ -395,7 +407,7 @@ static int probe_ns(void) {
 }
 
 int main(int argc, char **argv) {
-  const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL, *renderer = NULL;
+  const char *root_arg = getenv("MOS_GUEST_ROOT"), *cwd = "/", *argv0 = NULL, *renderer = NULL, *sys_arg = NULL;
   int verbose = 0, boot = 0, attach = 0, i = 1;
   char *extra_env[64];
   int nextra = 0;
@@ -409,6 +421,7 @@ int main(int argc, char **argv) {
     if (!strcmp(o, "-a")) { attach = 1; continue; }
     if (i + 1 >= argc) usage();
     if (!strcmp(o, "-r")) root_arg = argv[++i];
+    else if (!strcmp(o, "-s")) sys_arg = argv[++i];
     else if (!strcmp(o, "-C")) cwd = argv[++i];
     else if (!strcmp(o, "-0")) argv0 = argv[++i];
     else if (!strcmp(o, "-g")) renderer = argv[++i];
@@ -418,12 +431,12 @@ int main(int argc, char **argv) {
   if (i >= argc || !root_arg || (boot && attach) || (renderer && !boot)) usage();
   if (cwd[0] != '/') die("-C wants an absolute guest path, not %s%s", cwd, "");
 
-  char rootbuf[PATH_MAX];
-  if (!realpath(root_arg, rootbuf)) die("guest root %s: %s", root_arg, strerror(errno));
-  if (strlen(rootbuf) + 2 >= RT_ROOT_MAX) die("guest root path too long: %s%s", rootbuf, "");
-  strcpy(root, rootbuf);
-  root_len = strlen(root);
+  root_len = tree_arg("guest root", root_arg, root);
   if (root_len == 1) root_len = 0, root[0] = 0;  // guest root "/" = the host's
+  if (sys_arg) {
+    sys_len = tree_arg("system tree", sys_arg, sys);
+    if (sys_len == 1 || !root_len) die("-s wants a guest root and a system tree of their own (%s, %s)", root, sys);
+  }
 
   env_from_init_rc();
   env_set("HOME=/");
@@ -478,13 +491,17 @@ int main(int argc, char **argv) {
   memset(&g, 0, sizeof g);
   memcpy(g.root, root, root_len + 1);
   g.root_len = root_len;
+  memcpy(g.sys, sys, sys_len + 1);
+  g.sys_len = sys_len;
   char hp[PATH_MAX], real[PATH_MAX];
   host_path(hp, sizeof hp, exe);
   if (!realpath(hp, real)) die("%s: %s", exe, strerror(errno));
-  if (strncmp(real, root, root_len) || (real[root_len] != '/'))
+  int in_sys = sys_len && !strncmp(real, sys, sys_len) && real[sys_len] == '/';
+  size_t top = in_sys ? sys_len : root_len;
+  if (!in_sys && (strncmp(real, root, root_len) || real[root_len] != '/'))
     die("%s resolves outside the guest root (%s)", exe, real);
   snprintf(g.exe_host, sizeof g.exe_host, "%s", real);
-  snprintf(g.exe_guest, sizeof g.exe_guest, "%s", real + root_len);
+  snprintf(g.exe_guest, sizeof g.exe_guest, "%s", real + top);
 
   // The VM's shared state (file owners, credentials by pid): mapped before
   // rt_exec_init, so guest execs keep it.

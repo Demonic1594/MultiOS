@@ -30,6 +30,8 @@ __attribute__((noreturn)) void rt_call_on_stack(void (*fn)(void *), void *arg, v
 struct rt_guest {
   char root[RT_ROOT_MAX];        // host path of the guest's "/", no trailing slash
   size_t root_len;
+  char sys[RT_ROOT_MAX];         // the shared tree of read-only partitions (mos-run -s), or ""
+  size_t sys_len;
   char exe_guest[RT_PATH_MAX];   // what /proc/self/exe reads as inside the guest
   char exe_host[RT_PATH_MAX];    // the host file behind it (for stat/open)
 };
@@ -50,6 +52,9 @@ extern volatile long rt_n_trapped, rt_n_foreign;
 void rt_set_exe(const char *guest, const char *host);
 // Host path -> guest path, in place; returns the new length.
 long rt_unmap_path(char *s, long len);
+// Whether a guest path is in one of the read-only partitions a shared tree
+// holds (/system, /vendor, /apex, ...).
+int rt_is_sys_path(const char *guest);
 // Forget the guest's SIGSYS handler (exec resets handlers), keeping SIG_IGN.
 void rt_reset_guest_sigsys(void);
 

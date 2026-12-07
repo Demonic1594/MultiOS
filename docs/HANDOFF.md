@@ -251,8 +251,13 @@ Full design: `docs/DESIGN.md`.
    iptables, marks and
    `/proc/sys/net` (2d); a zero-copy display path (B or C in `docs/M3.md`,
    "Step 4: Choices") when frame cost matters.
-2. M5 (DESIGN.md): the P0 features. Identity profiles, several VMs, and
-   reset as a new device.
+2. M5 (`docs/M5.md`): the P0 features. Step 1a is done: `mos-run -s` takes
+   the read-only partitions from a tree several VMs share, refuses writes
+   there (EROFS/EXDEV, by where the kernel lands), and tests/m5.sh checks
+   it; two VMs boot side by side on the dev machine. Next: 1b, abstract
+   socket names per VM (the second VM's phone process crashes on the
+   first's `com.android.internal.telephony`), then 1c, the VM list in the
+   app; then identity profiles and reset as a new device.
 3. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.

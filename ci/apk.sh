@@ -5,7 +5,7 @@
 # build/mos-bindertest-android-ARCH, build/mos-render-android-ARCH,
 # build/mos-unpack-android-ARCH, build/guest-ARCH.tar.gz and
 # build/overlay-ARCH.tar.gz (ci/build.sh, render/build.sh, ci/guest.sh),
-# tests/m1.sh, tests/m2.sh, tests/m2b.sh, app/.
+# tests/m1.sh, tests/m2.sh, tests/m2b.sh, tests/m5.sh, app/.
 #
 #   ci/apk.sh arm64|x86_64
 #
@@ -51,7 +51,7 @@ apk=build/multios-test-$arch.apk
 rm -rf "$out"
 mkdir -p "$out/assets" "$out/classes" "$out/dex" "$out/lib/$abi"
 cp "build/guest-$arch.tar.gz" "$out/assets/guest.tar.gz"
-cp tests/m1.sh tests/m2.sh tests/m2b.sh "$out/assets/"
+cp tests/m1.sh tests/m2.sh tests/m2b.sh tests/m5.sh "$out/assets/"
 cp "build/mos-bindertest-android-$arch" "$out/assets/mos-bindertest"
 cp "build/mos-run-android-$arch" "$out/lib/$abi/libmosrun.so"
 cp "build/mos-render-android-$arch" "$out/lib/$abi/libmosrender.so"
