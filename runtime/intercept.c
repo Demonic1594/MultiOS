@@ -124,8 +124,8 @@ static const int trapped[] = {
 };
 // Also trapped, by rules of their own: clone() with CLONE_VFORK or a new
 // namespace, prctl's capability options, getsockopt's SO_PEERCRED and
-// SO_PEERSEC, socket(PF_KEY) and socket(AF_NETLINK), and timerfd_create and
-// timer_create on the alarm clocks.
+// SO_PEERSEC, socket(PF_KEY) and socket(AF_NETLINK), sendto() to a netlink
+// address, and timerfd_create and timer_create on the alarm clocks.
 #define NTRAPPED ((int)(sizeof trapped / sizeof trapped[0]))
 
 // Paths that stay on the host: the kernel's views, which the guest shares,
@@ -1159,30 +1159,74 @@ RT_NOSSP static long input_open(const char *m, long flags, char *b) {
 // boot), so a uevent socket never gets a message, as gVisor's never does
 // (pkg/sentry/socket/netlink/uevent): where the app may not open one, a
 // route netlink socket stands in, which an app may open and which gets
-// nothing it didn't ask for. vold and netd stop without one. And an app
-// may not bind a route socket (the phone refuses it with or without
-// multicast groups): a refused bind is retried without groups, and if that
-// is refused too the socket stays unbound and the bind succeeds. The kernel
-// gives an unbound netlink socket its port when it first sends, so requests
-// still get their answers; a socket that only listens hears nothing. The
-// VM's links and addresses are the app's and don't change while it runs, so
-// nothing is lost yet; the events come with the VM's own network (M5).
-// Where the host allows both (a shell, CI), they are the kernel's.
+// nothing it didn't ask for. vold and netd stop without one. Likewise for
+// sock_diag: netd's traffic controller listens on one for socket destroy
+// events and dereferences a null listener if it can't have one (Android
+// 12's TrafficController::start); the VM's sockets are the app's, and it
+// hears of none. And for netfilter: netd exits without its NFLOG listener
+// (main.cpp: makeNFLogListener), which would hear of packets the VM's
+// iptables rules log, and it has none yet (2d).
+// What is sent on a stand-in never reaches route netlink, which would read
+// it as its own (a sock_diag dump is RTM_NEWADDR there) or, on the phone,
+// refuse it at the send (SELinux checks each message an app sends on a
+// route socket: EINVAL for a type it doesn't know, which is netfilter's
+// every one), and netd exits if its first NFLOG configuration can't be
+// sent. So sendto() to a netlink address (the only one trapped: its 12
+// bytes) on a stand-in is the runtime's: NFLOG configuration that asks for
+// no answer goes nowhere and succeeds, as with a kernel whose NFLOG has
+// nothing to log; anything else is refused at once (EACCES, an app may
+// not), so no caller waits for an answer that never comes. A send without
+// an address (send, write) reaches route netlink, which refuses an app's
+// (netd logs it: its strict-mode socket, its socket destroyer).
+// A stand-in never joins groups (route events aren't what its owner reads):
+// the runtime keeps which fds are stand-ins, set or cleared at every netlink
+// socket() and checked by the socket's inode, as the numbers are reused.
+// And an app may not bind a route socket (the phone refuses it with or
+// without multicast groups): a refused bind is retried without groups, and
+// if that is refused too the socket stays unbound and the bind succeeds.
+// The kernel gives an unbound netlink socket its port when it first sends,
+// so requests still get their answers; a socket that only listens hears
+// nothing. The VM's links and addresses are the app's and don't change
+// while it runs, so nothing is lost yet; the events come with the VM's own
+// network (M5). Where the host allows them (a shell, CI), they are the
+// kernel's. A refused connect() of a stand-in to the kernel succeeds too
+// (TrafficController connects its listener): its sends are the runtime's.
 #define NETLINK_ROUTE_ 0
+#define NETLINK_SOCK_DIAG_ 4
+#define NETLINK_NETFILTER_ 12
 #define NETLINK_KOBJECT_UEVENT_ 15
+#define NL_STANDIN_FDS 1024
+static uint64_t nl_standin[NL_STANDIN_FDS];  // socket inode << 8 | the family it stands for; 0: none
+RT_NOSSP static uint64_t sock_ino(long fd) {
+  struct stat st;
+  return rt_syscall(__NR_fstat, fd, (long)&st, 0, 0, 0, 0) ? 0 : (uint64_t)st.st_ino;
+}
+// The family fd stands in for, or 0 if it isn't a stand-in.
+RT_NOSSP static int nl_standin_proto(long fd) {
+  if (fd < 0 || fd >= NL_STANDIN_FDS) return 0;
+  uint64_t v = __atomic_load_n(&nl_standin[fd], __ATOMIC_RELAXED);
+  return v && sock_ino(fd) == v >> 8 ? (int)(v & 0xff) : 0;
+}
 RT_NOSSP static long netlink_socket(const long a[6]) {
   long r = rt_syscall(__NR_socket, a[0], a[1], a[2], 0, 0, 0);
-  if ((r == -EACCES || r == -EPERM) && a[2] == NETLINK_KOBJECT_UEVENT_)
+  uint64_t v = 0;
+  if ((r == -EACCES || r == -EPERM) &&
+      (a[2] == NETLINK_KOBJECT_UEVENT_ || a[2] == NETLINK_SOCK_DIAG_ || a[2] == NETLINK_NETFILTER_)) {
     r = rt_syscall(__NR_socket, AF_NETLINK, a[1], NETLINK_ROUTE_, 0, 0, 0);
+    uint64_t ino = r >= 0 ? sock_ino(r) : 0;
+    if (ino) v = ino << 8 | (uint64_t)a[2];
+  }
+  if (r >= 0 && r < NL_STANDIN_FDS) __atomic_store_n(&nl_standin[r], v, __ATOMIC_RELAXED);
   return r;
 }
 #define SOCKADDR_NL_LEN 12  // family, pad, pid, groups
 RT_NOSSP static long netlink_bind(const long a[6], char *b) {
-  long r = rt_syscall(__NR_bind, a[0], a[1], a[2], 0, 0, 0);
+  int standin = nl_standin_proto(a[0]) != 0;
+  long r = standin ? -EACCES : rt_syscall(__NR_bind, a[0], a[1], a[2], 0, 0, 0);
   uint32_t groups;
   if ((r != -EACCES && r != -EPERM) || a[2] < SOCKADDR_NL_LEN) return r;
   mcopy(&groups, (const char *)a[1] + 8, 4);
-  if (groups) {
+  if (groups || standin) {
     mcopy(b, (const void *)a[1], SOCKADDR_NL_LEN);
     b[8] = b[9] = b[10] = b[11] = 0;
     r = rt_syscall(__NR_bind, a[0], (long)b, SOCKADDR_NL_LEN, 0, 0, 0);
@@ -1190,11 +1234,42 @@ RT_NOSSP static long netlink_bind(const long a[6], char *b) {
   }
   return 0;  // unbound, as above
 }
+RT_NOSSP static long netlink_connect(const long a[6]) {
+  long r = rt_syscall(__NR_connect, a[0], a[1], a[2], 0, 0, 0);
+  return (r == -EACCES || r == -EPERM) && nl_standin_proto(a[0]) ? 0 : r;
+}
+// Messages NFLOG takes as configuration and doesn't answer unless asked:
+// netfilter subsystem ULOG (4), NFULNL_MSG_CONFIG (1), without NLM_F_ACK.
+#define NFLOG_CONFIG_TYPE (4 << 8 | 1)
+#define NLM_F_ACK_ 4
+RT_NOSSP static int nflog_config_only(const char *p, long len) {
+  if (len < 16) return 0;
+  while (len >= 16) {
+    uint32_t hl;
+    uint16_t type, flags;
+    mcopy(&hl, p, 4);
+    mcopy(&type, p + 4, 2);
+    mcopy(&flags, p + 6, 2);
+    if (hl < 16 || hl > (uint64_t)len || type != NFLOG_CONFIG_TYPE || (flags & NLM_F_ACK_)) return 0;
+    long step = (long)((hl + 3) & ~3u);
+    p += step;
+    len -= step;
+  }
+  return 1;
+}
+RT_NOSSP static long netlink_sendto(const long a[6]) {
+  int proto = nl_standin_proto(a[0]);
+  uint16_t family;
+  if (!proto || !a[4]) return SYSCALL6(__NR_sendto, a);
+  mcopy(&family, (const void *)a[4], 2);
+  if (family != AF_NETLINK) return SYSCALL6(__NR_sendto, a);
+  return proto == NETLINK_NETFILTER_ && nflog_config_only((const char *)a[1], a[2]) ? a[2] : -EACCES;
+}
 
 RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2) {
   const struct sockaddr_un *su = (const struct sockaddr_un *)a[1];
   long len = a[2], off = (long)offsetof(struct sockaddr_un, sun_path);
-  if (su && len >= 2 && su->sun_family == AF_NETLINK && nr == __NR_bind) return netlink_bind(a, b1);
+  if (su && len >= 2 && su->sun_family == AF_NETLINK) return nr == __NR_bind ? netlink_bind(a, b1) : netlink_connect(a);
   // The VM has no vsock (the host's would reach the host's hypervisor
   // services). The emulator's pipe library tries it first, then opens the
   // pipe device; ENODEV is what a kernel without a vsock transport says.
@@ -1698,6 +1773,8 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
 
     case __NR_bind: case __NR_connect:
       return unix_addr_call(nr, a, b1, b2);
+    case __NR_sendto:  // to a netlink address, the only ones trapped
+      return netlink_sendto(a);
     case __NR_getsockname: case __NR_getpeername: case __NR_accept: case __NR_accept4:
       return sock_name_call(nr, a, b1);
     case __NR_getsockopt:
@@ -1950,6 +2027,11 @@ int rt_intercept_install(const struct rt_guest *g) {
   LD(ARG_LO(0));
   JEQ(AF_KEY, TO_CHECK, 0);
   JEQ(AF_NETLINK, TO_CHECK, TO_ALLOW);
+  // sendto() to a netlink address (12 bytes): on a netlink stand-in, the
+  // runtime's (see dispatch).
+  JEQ(__NR_sendto, 0, 2);
+  LD(ARG_LO(5));
+  JEQ(SOCKADDR_NL_LEN, TO_CHECK, TO_ALLOW);
   // timerfd_create(): the alarm clocks (see dispatch).
   JEQ(__NR_timerfd_create, 0, 3);
   LD(ARG_LO(0));

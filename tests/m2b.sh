@@ -319,8 +319,14 @@ if [ -z "${MOS_RENDER:-}" ]; then
   # Android 12's netd exits without bpf maps, its netlink sockets and NFLOG;
   # the framework waits for it. What a guest process gets here, from the host
   # kernel (and, on a phone, the app's SELinux domain), shapes what the
-  # runtime emulates (docs/M4.md). Information only, no PASS or FAIL.
-  vm /data/local/tmp/mos-bindertest net | grep '^  \[INFO\]'
+  # runtime emulates (docs/M4.md). Information only, no PASS or FAIL, but
+  # for what netd crashes without.
+  net=$(vm /data/local/tmp/mos-bindertest net)
+  printf '%s\n' "$net" | grep '^  \[INFO\]'
+  check "netd's socket destroy listener opens, binds and connects (a stand-in where the host refuses sock_diag)" \
+    "$net" -F "socket destroy listener (NETLINK_INET_DIAG, TrafficController): socket ok, bind to groups 0xf ok, connect to the kernel ok"
+  check "netd's NFLOG listener opens and sends its first configuration (the runtime takes it where the host refuses netfilter)" \
+    "$net" -F "NFLogListener, as netd makes it (NETLINK_NETFILTER): socket ok, SO_TIMESTAMP ok, PF_UNBIND sent ok"
 fi
 
 if [ -n "${MOS_RENDER:-}" ]; then

@@ -1345,7 +1345,51 @@ static int net(void) {
   }
   info("NFLOG, for netd's wakeup and quota alerts (NETLINK_NETFILTER)", d);
 
-  // TrafficController's socket-destroy listener and XfrmController (logged).
+  // NFLogListener as netd makes it (makeNFLogListener): its first
+  // configuration, PF_UNBIND, sent to the kernel with no answer asked. netd
+  // exits if the send fails.
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_NETFILTER);
+  if (fd >= 0) {
+    int on = 1;
+    long ts = setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &on, sizeof on) ? -errno : 0;
+    struct {
+      struct nlmsghdr h;
+      struct nfgenmsg g;
+      struct nlattr a;
+      struct nfulnl_msg_config_cmd c;
+      uint8_t pad[3];
+    } cfg = {.h = {.nlmsg_len = sizeof cfg, .nlmsg_type = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_CONFIG,
+                   .nlmsg_flags = NLM_F_REQUEST},
+             .g = {.nfgen_family = AF_UNSPEC, .version = NFNETLINK_V0},
+             .a = {.nla_len = NLA_HDRLEN + sizeof(struct nfulnl_msg_config_cmd), .nla_type = NFULA_CFG_CMD},
+             .c = {.command = NFULNL_CFG_CMD_PF_UNBIND}};
+    struct sockaddr_nl k = {.nl_family = AF_NETLINK};
+    long sent = sendto(fd, &cfg, sizeof cfg, 0, (struct sockaddr *)&k, sizeof k);
+    snprintf(d, sizeof d, "socket ok, SO_TIMESTAMP %s, PF_UNBIND sent %s", res(ts, e1, sizeof e1),
+             sent == (long)sizeof cfg ? "ok" : sent < 0 ? strerror(errno) : "short");
+    close(fd);
+  } else {
+    snprintf(d, sizeof d, "socket: %s", strerror(errno));
+  }
+  info("NFLogListener, as netd makes it (NETLINK_NETFILTER)", d);
+
+  // TrafficController's listener for socket destroy events, as it makes it:
+  // netd dereferences a null listener if it can't have one (docs/M4.md).
+  fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_INET_DIAG);
+  if (fd >= 0) {
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = 0xf};  // SKNLGRP_INET{,6}_{TCP,UDP}_DESTROY
+    long b = bind(fd, (struct sockaddr *)&a, sizeof a) ? -errno : 0;
+    struct sockaddr_nl k = {.nl_family = AF_NETLINK};
+    long c = connect(fd, (struct sockaddr *)&k, sizeof k) ? -errno : 0;
+    snprintf(d, sizeof d, "socket ok, bind to groups 0xf %s, connect to the kernel %s", res(b, e1, sizeof e1),
+             res(c, e2, sizeof e2));
+    close(fd);
+  } else {
+    snprintf(d, sizeof d, "socket: %s", strerror(errno));
+  }
+  info("its socket destroy listener (NETLINK_INET_DIAG, TrafficController)", d);
+
+  // A sock_diag dump (SockDiag, which destroys sockets) and XfrmController (logged).
   fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_INET_DIAG);
   long diag = fd < 0 ? -errno : 0;
   if (fd >= 0) {
