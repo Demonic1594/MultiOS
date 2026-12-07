@@ -1157,12 +1157,15 @@ RT_NOSSP static long input_open(const char *m, long flags, char *b) {
 // boot), so a uevent socket never gets a message, as gVisor's never does
 // (pkg/sentry/socket/netlink/uevent): where the app may not open one, a
 // route netlink socket stands in, which an app may open and which gets
-// nothing it didn't ask for. vold and netd stop without one. And a route
-// socket may not join multicast groups: its bind, refused, binds it without
-// them. The VM's links and addresses are the app's and don't change while
-// it runs, so nothing is lost yet; the events come with the VM's own
-// network (M5). Where the host allows both (a shell, CI), they are the
-// kernel's.
+// nothing it didn't ask for. vold and netd stop without one. And an app
+// may not bind a route socket (the phone refuses it with or without
+// multicast groups): a refused bind is retried without groups, and if that
+// is refused too the socket stays unbound and the bind succeeds. The kernel
+// gives an unbound netlink socket its port when it first sends, so requests
+// still get their answers; a socket that only listens hears nothing. The
+// VM's links and addresses are the app's and don't change while it runs, so
+// nothing is lost yet; the events come with the VM's own network (M5).
+// Where the host allows both (a shell, CI), they are the kernel's.
 #define NETLINK_ROUTE_ 0
 #define NETLINK_KOBJECT_UEVENT_ 15
 RT_NOSSP static long netlink_socket(const long a[6]) {
@@ -1177,10 +1180,13 @@ RT_NOSSP static long netlink_bind(const long a[6], char *b) {
   uint32_t groups;
   if ((r != -EACCES && r != -EPERM) || a[2] < SOCKADDR_NL_LEN) return r;
   mcopy(&groups, (const char *)a[1] + 8, 4);
-  if (!groups) return r;
-  mcopy(b, (const void *)a[1], SOCKADDR_NL_LEN);
-  b[8] = b[9] = b[10] = b[11] = 0;
-  return rt_syscall(__NR_bind, a[0], (long)b, SOCKADDR_NL_LEN, 0, 0, 0);
+  if (groups) {
+    mcopy(b, (const void *)a[1], SOCKADDR_NL_LEN);
+    b[8] = b[9] = b[10] = b[11] = 0;
+    r = rt_syscall(__NR_bind, a[0], (long)b, SOCKADDR_NL_LEN, 0, 0, 0);
+    if (r != -EACCES && r != -EPERM) return r;
+  }
+  return 0;  // unbound, as above
 }
 
 RT_NOSSP static long unix_addr_call(long nr, const long a[6], char *b1, char *b2) {

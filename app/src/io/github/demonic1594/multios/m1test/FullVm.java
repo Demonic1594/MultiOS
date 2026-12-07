@@ -159,24 +159,46 @@ final class FullVm {
     for (String l : focus.split("\n")) {
       if (l.contains("mCurrentFocus") || l.contains("mFocusedApp")) main.line("  [INFO] " + l.trim());
     }
+    reportServiceDeaths();
     List<String> picked = new ArrayList<>();
+    List<String> stack = new ArrayList<>();  // the first crash of a Java process, whole
+    List<String> sqlite = new ArrayList<>();
     if (log.isFile()) {
       String[] keys = {"am_crash", "am_anr", "ANR in", "FATAL", "Fatal signal", "FatalError", "has died",
         " F DEBUG", "Displayed ", "wm_on_resume_called", "boot_progress_", "beginning of crash"};
+      String stackPid = null;
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(log),
           StandardCharsets.UTF_8))) {
         for (String l; (l = r.readLine()) != null; ) {
+          String cut = l.length() > 300 ? l.substring(0, 300) : l;
+          String[] f = l.trim().split("\\s+", 4);
+          if (l.contains(" AndroidRuntime: ") && f.length > 2) {
+            if (stackPid == null && l.contains("FATAL EXCEPTION")) stackPid = f[2];
+            if (f[2].equals(stackPid) && stack.size() < 40) stack.add(cut);
+          }
+          if (l.contains(" SQLiteLog: ") && sqlite.size() < 10) sqlite.add(cut);
           for (String k : keys) {
             if (l.contains(k)) {
-              picked.add(l.length() > 300 ? l.substring(0, 300) : l);
+              picked.add(cut);
               break;
             }
           }
         }
       }
+      // A crash loop repeats itself: the first lines say how it began, the last how it stands.
       main.line("  [INFO] the guest's log: " + log.length() + " bytes; " + picked.size() + " lines of note"
-          + (picked.size() > 120 ? " (the last 120)" : "") + ":");
-      for (int i = Math.max(0, picked.size() - 120); i < picked.size(); i++) main.line("    " + picked.get(i));
+          + (picked.size() > 120 ? " (the first 60 and the last 60)" : "") + ":");
+      for (int i = 0; i < picked.size(); i++) {
+        if (picked.size() > 120 && i == 60) {
+          main.line("    ...");
+          i = picked.size() - 60;
+        }
+        main.line("    " + picked.get(i));
+      }
+      if (!stack.isEmpty()) main.line("  [INFO] the first crash, whole:");
+      for (String l : stack) main.line("    " + l);
+      if (!sqlite.isEmpty()) main.line("  [INFO] SQLite said:");
+      for (String l : sqlite) main.line("    " + l);
       main.line("  " + main.saveFileToDownloads(log, "multios-full-logcat.txt", "text/plain"));
     }
     File png = new File(files, "full-vm.png");
@@ -185,6 +207,31 @@ final class FullVm {
         display.frames(), display.fps(), 100 * display.litFraction()));
     if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-vm.png", "image/png"));
     main.line("  the VM keeps running: use it in the window; \"Stop VM\" powers it off");
+  }
+
+  /** The guest's init logs each service that dies: which ones did, how often, and how. */
+  private void reportServiceDeaths() throws IOException {
+    File kmsg = new File(tree, ".mos/kmsg");
+    if (!kmsg.isFile()) return;
+    java.util.regex.Pattern died = java.util.regex.Pattern.compile(
+        "init: Service '([^']+)' \\(pid \\d+\\) (exited with status [1-9]\\d*|killed by signal \\d+|received signal \\d+)");
+    java.util.Map<String, Integer> times = new java.util.LinkedHashMap<>();
+    java.util.Map<String, String> how = new java.util.HashMap<>();
+    try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(kmsg),
+        StandardCharsets.UTF_8))) {
+      for (String l; (l = r.readLine()) != null; ) {
+        java.util.regex.Matcher m = died.matcher(l);
+        if (!m.find()) continue;
+        times.merge(m.group(1), 1, Integer::sum);
+        how.put(m.group(1), m.group(2));
+      }
+    }
+    StringBuilder b = new StringBuilder();
+    for (java.util.Map.Entry<String, Integer> e : times.entrySet()) {
+      b.append(b.length() == 0 ? "" : "; ").append(e.getKey()).append(" x").append(e.getValue())
+          .append(" (").append(how.get(e.getKey())).append(")");
+    }
+    main.line("  [INFO] services that died: " + (b.length() == 0 ? "none" : b));
   }
 
   /** Google's zip, resumable, checked against its SHA-1. */
