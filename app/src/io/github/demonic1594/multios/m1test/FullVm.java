@@ -39,14 +39,20 @@ import java.util.concurrent.TimeUnit;
  */
 final class FullVm {
   private static final String BASE = "https://dl.google.com/android/repository/sys-img/android/";
-  private static final long BOOT_LIMIT_MS = 360_000, AFTER_BOOT_MS = 45_000, WEBVIEW_MS = 25_000;
+  private static final long BOOT_LIMIT_MS = 360_000, AFTER_BOOT_MS = 45_000, WEBVIEW_MS = 45_000;
 
   private final Main main;
   private final VmDisplay display;
   private final File files, vm, tree;
   private final String mosRun, mosRender, mosUnpack;
-  private volatile Process proc;
+  private volatile Process proc, logcat;
   private volatile boolean stopping;
+  /**
+   * The guest's whole log, kept by a logcat in the VM as it comes (and rotated, at most twice
+   * this size), so it outlives "Stop VM": logd's buffers go with the VM.
+   */
+  private static final String LIVE_LOG = "data/local/tmp/mos-logcat.txt";
+  private static final int LIVE_LOG_KB = 16384;
 
   FullVm(Main main, VmDisplay display, File files, String libDir) {
     this.main = main;
@@ -64,10 +70,16 @@ final class FullVm {
     return p != null && p.isAlive();
   }
 
+  boolean stopping() {
+    return stopping;
+  }
+
   void stop() {
     stopping = true;
     Process p = proc;
     if (p != null) p.destroy();
+    Process l = logcat;
+    if (l != null) l.destroy();
     display.stop();
   }
 
@@ -136,6 +148,8 @@ final class FullVm {
           seen[i] = true;
           main.line(String.format(Locale.ROOT, "  [INFO] %s at %.0f s", marks[i][2],
               (SystemClock.elapsedRealtime() - t0) / 1000.0));
+          // After post-fs-data (its /data/local/tmp); logd has run since init.
+          if (marks[i][2].equals("zygote")) startLiveLog();
         }
       }
       if (seen[marks.length - 1]) {
@@ -158,23 +172,73 @@ final class FullVm {
    */
   private void webView() throws Exception {
     main.line("  opening a page in WebView (Settings' third-party licenses, shown by HTMLViewer)");
-    attach("/system/bin/am", "start", "-W", "-a", "android.settings.LICENSE");
-    SystemClock.sleep(WEBVIEW_MS);
+    long t0 = SystemClock.elapsedRealtime();
+    attach("/system/bin/am", "start", "-a", "android.settings.LICENSE");
     String focus = "";
-    for (String l : attach("/system/bin/dumpsys", "window", "displays").split("\n")) {
-      if (l.contains("mCurrentFocus")) focus = l.trim();
+    boolean shown = false;
+    while (!stopping && !shown && SystemClock.elapsedRealtime() - t0 < WEBVIEW_MS) {
+      SystemClock.sleep(2000);
+      focus = focus();
+      shown = focus.contains("com.android.htmlviewer");
     }
-    boolean shown = focus.contains("com.android.htmlviewer");
-    main.line((shown ? "  [PASS] " : "  [FAIL] ") + "WebView shows the page (" + (focus.isEmpty() ? "no focus" : focus) + ")");
+    long took = SystemClock.elapsedRealtime() - t0;
+    if (shown) {
+      // Then the page draws: a renderer that dies takes HTMLViewer with it.
+      SystemClock.sleep(8000);
+      focus = focus();
+      shown = focus.contains("com.android.htmlviewer");
+    }
+    if (stopping) {
+      main.line("  [INFO] the VM was stopped during the WebView check: no result");
+      return;
+    }
+    main.line((shown ? "  [PASS] " : "  [FAIL] ") + "WebView shows the page"
+        + String.format(Locale.ROOT, " (HTMLViewer %s after %.0f s; %s)", shown ? "in front" : "not in front",
+            took / 1000.0, focus.isEmpty() ? "no focus" : focus));
     File png = new File(files, "full-webview.png");
     display.saveLast(png);
     if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-webview.png", "image/png"));
     attach("/system/bin/input", "keyevent", "KEYCODE_HOME");
   }
 
+  /** The window manager's mCurrentFocus line ("" if none). */
+  private String focus() {
+    for (String l : attach("/system/bin/dumpsys", "window", "displays").split("\n")) {
+      if (l.contains("mCurrentFocus")) return l.trim();
+    }
+    return "";
+  }
+
+  private void startLiveLog() {
+    try {
+      new File(tree, LIVE_LOG).delete();
+      new File(tree, LIVE_LOG + ".1").delete();
+      logcat = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-b", "all",
+          "-v", "threadtime", "-f", "/" + LIVE_LOG, "-r", Integer.toString(LIVE_LOG_KB), "-n", "1")
+          .redirectErrorStream(true).redirectOutput(new File(vm, "logcat-out.txt")).start();
+    } catch (IOException e) {
+      main.line("  [INFO] no live log: " + e);
+    }
+  }
+
+  /** The live log (its rotated part first) into dest; false if there is none. */
+  private boolean liveLog(File dest) throws IOException {
+    File cur = new File(tree, LIVE_LOG), old = new File(tree, LIVE_LOG + ".1");
+    if (!cur.isFile()) return false;
+    try (OutputStream o = new FileOutputStream(dest)) {
+      for (File f : new File[] {old, cur}) {
+        if (!f.isFile()) continue;
+        try (InputStream in = new FileInputStream(f)) {
+          Main.copy(in, o);
+        }
+      }
+    }
+    return true;
+  }
+
   private void report() throws Exception {
     File log = new File(vm, "logcat.txt");
-    if (proc.isAlive()) {
+    if (!liveLog(log) && proc.isAlive()) {
       Process p = new ProcessBuilder(mosRun, "-a", "-r", tree.getPath(), "/system/bin/logcat", "-d", "-b", "all")
           .redirectErrorStream(true).redirectOutput(log).start();
       if (!p.waitFor(60, TimeUnit.SECONDS)) p.destroy();
@@ -190,7 +254,7 @@ final class FullVm {
     if (log.isFile()) {
       String[] keys = {"am_crash", "am_anr", "ANR in", "FATAL", "Fatal signal", "FatalError", "has died",
         " F DEBUG", "Displayed ", "wm_on_resume_called", "boot_progress_", "beginning of crash",
-        "wrong protection mask", "WebViewZygoteInit"};
+        "wrong protection mask", "WebViewZygoteInit", " E chromium", "WebViewFactory"};
       String stackPid = null;
       try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(log),
           StandardCharsets.UTF_8))) {
@@ -231,7 +295,8 @@ final class FullVm {
     main.line(String.format(Locale.ROOT, "  [INFO] frames shown: %d (%.1f a second); the last one %.1f%% lit (files/full-vm.png)",
         display.frames(), display.fps(), 100 * display.litFraction()));
     if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-vm.png", "image/png"));
-    main.line("  the VM keeps running: use it in the window; \"Stop VM\" powers it off");
+    main.line(stopping ? "  the VM is powered off"
+        : "  the VM keeps running: use it in the window; \"Stop VM\" powers it off");
     // Now, not only at "Stop VM": the report can be sent while the VM is in use.
     main.line("  " + main.saveOutputToDownloads("multios-full-out.txt"));
   }

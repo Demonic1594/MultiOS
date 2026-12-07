@@ -118,8 +118,8 @@ public class Main extends Activity {
   /** Boot the full image (once the tests are done), or power it off. */
   private void fullVm() {
     if (fullVm.running()) {
+      if (!fullVm.stopping()) line("(powering the full VM off)");
       fullVm.stop();
-      line("(the full VM is powered off)");
       full.setText("Full VM");
       return;
     }
