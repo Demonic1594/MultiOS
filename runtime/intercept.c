@@ -2014,6 +2014,82 @@ RT_NOSSP static long dispatch(long nr, long a[6], void *uc) {
 #undef MAP_TARGET
 }
 
+// A note in the VM's kernel log (/dev/kmsg, the tree's .mos/kmsg) the first
+// time in a process that a filter other than ours traps one of its calls:
+// the guest's own (Chromium's sandbox) or the app's. One note per call and
+// trap data, at most NOTE_MAX a process. Chromium's sandbox ends a process
+// with a SIGSEGV on a call it refuses, and its renderer leaves no tombstone
+// (it may not reach tombstoned, and crashpad's handler needs ptrace): the
+// note names the call. The Full VM report lists them.
+#define NOTE_MAX 32
+static long note_pid;
+static int note_n;
+static unsigned note_key[NOTE_MAX];
+RT_NOSSP static int put_hex(char *o, unsigned long v) {
+  char d[16];
+  int k = 0, n = 0;
+  do d[k++] = "0123456789abcdef"[v & 15]; while ((v >>= 4) && k < (int)sizeof d);
+  o[n++] = '0';
+  o[n++] = 'x';
+  while (k) o[n++] = d[--k];
+  return n;
+}
+RT_NOSSP static int put_str(char *o, const char *s) {
+  size_t n = slen(s);
+  mcopy(o, s, n);
+  return (int)n;
+}
+RT_NOSSP static void note_trap(const char *who, const siginfo_t *si, unsigned data, ucontext_t *uc) {
+  long pid = rt_syscall(__NR_getpid, 0, 0, 0, 0, 0, 0);
+  if (pid != note_pid) note_pid = pid, note_n = 0;  // a new process (fork copies the table)
+  unsigned key = (unsigned)si->si_syscall << 16 | (data & 0xffff);
+  for (int i = 0; i < note_n; i++)
+    if (note_key[i] == key) return;
+  if (note_n >= NOTE_MAX) return;
+  note_key[note_n++] = key;
+  char m[256];
+  int n = put_str(m, "<4>mos-run: pid ");
+  n += put_dec(m + n, (unsigned long)pid);
+  n += put_str(m + n, " tid ");
+  n += put_dec(m + n, (unsigned long)rt_syscall(__NR_gettid, 0, 0, 0, 0, 0, 0));
+  n += put_str(m + n, ": ");
+  n += put_str(m + n, who);
+  n += put_str(m + n, " trapped call ");
+  n += put_dec(m + n, (unsigned long)si->si_syscall);
+  n += put_str(m + n, " (");
+  for (int i = 0; i < 3; i++) {
+    if (i) m[n++] = ' ';
+    n += put_hex(m + n, (unsigned long)ARG(uc, i));
+  }
+  n += put_str(m + n, "), data ");
+  n += put_dec(m + n, data);
+  m[n++] = '\n';
+  static const char kmsg[] = "/.mos/kmsg";
+  char p[RT_ROOT_MAX + sizeof kmsg];
+  if (G.root_len + sizeof kmsg > sizeof p) return;
+  mcopy(p, G.root, G.root_len);
+  mcopy(p + G.root_len, kmsg, sizeof kmsg);
+  long fd = rt_syscall(__NR_openat, AT_FDCWD, (long)p, O_WRONLY | O_APPEND | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return;
+  rt_syscall(__NR_write, fd, (long)m, n, 0, 0, 0);
+  rt_syscall(__NR_close, fd, 0, 0, 0, 0, 0);
+}
+
+// The seal that makes the VM's ashmem read-only (libcutils on memfd,
+// ASharedMemory_setProt: F_ADD_SEALS with F_SEAL_FUTURE_WRITE) stands in for
+// the ashmem ioctl a device makes (ASHMEM_SET_PROT_MASK), which a sandbox
+// allows: Chromium's lets every ioctl through on Android. Chromium 91's (the
+// image's WebView) allows only the seal, grow and shrink seals, and crashes
+// the renderer on this one; Chromium allows it from 101 (crbug.com/1299437,
+// from Waydroid, which has ashmem on memfd too). When a guest's filter traps
+// this call, the runtime carries it out, as that later rule does.
+#define F_ADD_SEALS_ 1033
+RT_NOSSP static int ashmem_seal(long nr, ucontext_t *uc) {
+  const unsigned long seals = 1 | 2 | 4 | F_SEAL_FUTURE_WRITE_;  // seal, shrink, grow, future write
+  return nr == __NR_fcntl && (int)ARG(uc, 1) == F_ADD_SEALS_ &&
+         ((unsigned long)ARG(uc, 2) & F_SEAL_FUTURE_WRITE_) && !((unsigned long)ARG(uc, 2) & ~seals);
+}
+
 // A SIGSYS that is not one of our traps (raise/kill, or a trap from another
 // filter): give the guest what it asked for.
 RT_NOSSP static void forward_sigsys(int sig, siginfo_t *si, void *uc) {
@@ -2047,11 +2123,19 @@ RT_NOSSP static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
     rt_n_foreign++;
     if (si->si_errno & RT_GUEST_TRAP) {  // the guest's own (guest_filter): as the kernel would
       si->si_errno &= RT_GUEST_TRAP - 1;
+      if (ashmem_seal(si->si_syscall, uc)) {
+        note_trap("its own seccomp filter (ashmem's read-only seal: carried out)", si,
+                  (unsigned)si->si_errno, uc);
+        SET_RET(uc, rt_syscall(__NR_fcntl, ARG(uc, 0), ARG(uc, 1), ARG(uc, 2), 0, 0, 0));
+        return;
+      }
+      note_trap("its own seccomp filter", si, (unsigned)si->si_errno, uc);
       forward_sigsys(sig, si, ucv);
       return;
     }
     // The app's (the host's) filter: the guest made a call apps may not
     // make, and gets an error rather than the app's death.
+    note_trap("the app's seccomp filter (ENOSYS)", si, (unsigned)si->si_errno, uc);
     SET_RET(uc, -ENOSYS);
     return;
   }

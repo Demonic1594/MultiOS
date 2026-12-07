@@ -333,9 +333,12 @@ final class FullVm {
         "init: Service '([^']+)' \\(pid \\d+\\) (exited with status [1-9]\\d*|killed by signal \\d+|received signal \\d+)");
     java.util.Map<String, Integer> times = new java.util.LinkedHashMap<>();
     java.util.Map<String, String> how = new java.util.HashMap<>();
+    java.util.List<String> traps = new java.util.ArrayList<>();
     try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(kmsg),
         StandardCharsets.UTF_8))) {
       for (String l; (l = r.readLine()) != null; ) {
+        int t = l.indexOf("mos-run: pid ");
+        if (t >= 0 && traps.size() < 200) traps.add(l.substring(t + 9));
         java.util.regex.Matcher m = died.matcher(l);
         if (!m.find()) continue;
         times.merge(m.group(1), 1, Integer::sum);
@@ -348,6 +351,12 @@ final class FullVm {
           .append(" (").append(how.get(e.getKey())).append(")");
     }
     main.line("  [INFO] services that died: " + (b.length() == 0 ? "none" : b));
+    // runtime/intercept.c (note_trap): calls a seccomp filter other than the
+    // runtime's trapped, first time per process; Chromium's sandbox crashes a
+    // process on a call it refuses.
+    main.line("  [INFO] calls another seccomp filter trapped (pid, call number, first arguments): "
+        + (traps.isEmpty() ? "none" : traps.size()));
+    for (String l : traps) main.line("    " + l);
   }
 
   /** Google's zip, resumable, checked against its SHA-1. */

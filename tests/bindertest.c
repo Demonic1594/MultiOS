@@ -624,6 +624,47 @@ static void guest_seccomp(void *arg) {
          "a seccomp filter of the guest's own: it decides for the guest, not for the runtime", d);
 }
 
+// Chromium 91's sandbox (the image's WebView) allows F_ADD_SEALS with the
+// seal, grow and shrink seals only, and crashes the renderer on any other
+// (trap 1, its CrashSIGSYS). The VM's ashmem is a memfd, which libcutils
+// makes read-only with F_SEAL_FUTURE_WRITE in place of the ashmem ioctl a
+// device makes: the runtime carries that seal out (Chromium allows it from
+// 101). Other seals are still the guest's filter's to refuse.
+static void chromium_seal(void *arg) {
+  (void)arg;
+  char d[256];
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_sys;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSYS, &sa, NULL);
+  int fd = (int)syscall(__NR_memfd_create, "mos-ashmem", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  struct sock_filter f[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fcntl, 0, 5),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1])),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_ADD_SEALS, 0, 3),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, ~(uint32_t)(F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK), 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {(unsigned short)(sizeof f / sizeof *f), f};
+  prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  int in = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+  sys_trapped = 0;
+  int ro = fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+  int after_ro = sys_trapped;
+  int seals = fcntl(fd, F_GET_SEALS);
+  fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE);  // not ashmem's: the guest's filter traps it
+  snprintf(d, sizeof d, "memfd %s; filter %d; F_SEAL_FUTURE_WRITE %d (trapped %d), seals 0x%x; "
+           "F_SEAL_WRITE trapped %d (nr %d, data %d)", fd >= 0 ? "ok" : strerror(errno), in, ro, after_ro,
+           seals, sys_trapped - after_ro, sys_nr[0], sys_errno[0]);
+  result(fd >= 0 && in == 0 && ro == 0 && after_ro == 0 && seals >= 0 && (seals & F_SEAL_FUTURE_WRITE) &&
+             sys_trapped == 1 && sys_nr[0] == __NR_fcntl && sys_errno[0] == 1,
+         "ashmem's read-only seal under Chromium 91's sandbox, which refuses it (the image's WebView)", d);
+}
+
 static void *rt_thread(void *arg) { return arg; }
 
 // Android 12's linker maps libraries with PROT_BTI where the CPU has branch
@@ -831,6 +872,7 @@ static int kernel(void) {
   main_stack();
   own_fds();
   in_child(guest_seccomp, NULL);
+  in_child(chromium_seal, NULL);
   alarm_timers();
   shared_memory();
   cpu_features();

@@ -349,7 +349,9 @@ full-tree boot is a manual experiment for now: the tree is about 3 GB.
 - **Guest seccomp filters** can't refuse a call that the runtime traps and
   carries out itself (an `open`, say): our trap comes first. Their kills
   and traps on other calls work as on a kernel, a trap's data included
-  (Chromium's sandbox numbers its traps there).
+  (Chromium's sandbox numbers its traps there). One exception: a trapped
+  `F_ADD_SEALS` with `F_SEAL_FUTURE_WRITE`, the VM's ashmem made read-only,
+  is carried out (M4, WebView).
 - **`/proc/<pid>/cmdline`, `/proc/mounts`** are the host's (they show the
   launcher's path and the host's mounts). `/proc/<pid>/status` shows host
   uids and gids.
