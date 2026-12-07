@@ -47,7 +47,8 @@ import java.util.Locale;
  *
  * <p>Output goes to the screen, logcat (tag MultiOS), files/test-out.txt (read
  * by CI through run-as, with files/test-done holding the exit status: 0 if
- * every test passed) and Download/multios-app-out.txt. The last frame the
+ * every test passed) and Download/multios-app-out.txt (the full VM's to
+ * Download/multios-full-out.txt). The last frame the
  * window drew goes to files/display.png.
  *
  * <p>"Full VM" boots the whole Android 12 image instead ({@link FullVm}),
@@ -148,7 +149,7 @@ public class Main extends Activity {
           writeText(new File(getFilesDir(), "full-vm-out.txt"), all);
         } catch (IOException ignored) {
         }
-        line(saveToDownloads(all));
+        line(saveToDownloads(all, "multios-full-out.txt"));
         runOnUiThread(() -> full.setText(fullVm.running() ? "Stop VM" : "Full VM"));
       }
     }, "multios-full-vm").start();
@@ -293,9 +294,22 @@ public class Main extends Activity {
   }
 
   private String saveToDownloads(String s) {
+    return saveToDownloads(s, "multios-app-out.txt");
+  }
+
+  /** The output so far, to Download (name); a line saying how it went. */
+  String saveOutputToDownloads(String name) {
+    String all;
+    synchronized (output) {
+      all = output.toString();
+    }
+    return saveToDownloads(all, name);
+  }
+
+  private String saveToDownloads(String s, String name) {
     try {
       ContentValues v = new ContentValues();
-      v.put(MediaStore.MediaColumns.DISPLAY_NAME, "multios-app-out.txt");
+      v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
       v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
       v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
       Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
@@ -303,7 +317,7 @@ public class Main extends Activity {
       try (OutputStream o = getContentResolver().openOutputStream(uri)) {
         o.write(s.getBytes(StandardCharsets.UTF_8));
       }
-      return "(a copy is in Download/, named multios-app-out.txt or similar)";
+      return "(a copy is in Download/, named " + name + " or similar)";
     } catch (Exception e) {
       return "(could not save a copy to Download: " + e + ")";
     }

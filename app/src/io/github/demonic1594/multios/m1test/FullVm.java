@@ -33,8 +33,9 @@ import java.util.concurrent.TimeUnit;
  * with touch. Once it reports sys.boot_completed it opens a page in WebView
  * and goes back to the home screen. Then (or after a time limit) the
  * app takes the guest's log: a summary goes to the output, the whole log to
- * Download/multios-full-logcat.txt, the last frame to files/full-vm.png. The
- * VM keeps running until {@link #stop()}.
+ * Download/multios-full-logcat.txt, the last frame to files/full-vm.png, the
+ * output so far to Download/multios-full-out.txt. The VM keeps running until
+ * {@link #stop()}.
  */
 final class FullVm {
   private static final String BASE = "https://dl.google.com/android/repository/sys-img/android/";
@@ -231,6 +232,8 @@ final class FullVm {
         display.frames(), display.fps(), 100 * display.litFraction()));
     if (png.isFile()) main.line("  " + main.saveFileToDownloads(png, "multios-full-vm.png", "image/png"));
     main.line("  the VM keeps running: use it in the window; \"Stop VM\" powers it off");
+    // Now, not only at "Stop VM": the report can be sent while the VM is in use.
+    main.line("  " + main.saveOutputToDownloads("multios-full-out.txt"));
   }
 
   /** The guest's init logs each service that dies: which ones did, how often, and how. */
