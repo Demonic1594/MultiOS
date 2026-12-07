@@ -56,9 +56,8 @@ mkvm() {
     case " $PARTS data bin " in *" $n "*) continue ;; esac
     cp -RP "$e" "$v/" || exit 2
   done
-  # The VM's /bin is the link below. (On the emulator the tree has had a
-  # bin of its own by now, which wasn't a link into /system: what it is.)
-  if [ -e "$G/bin" ] || [ -L "$G/bin" ]; then echo "  (the tree's own bin, not copied: $(ls -ld "$G/bin" 2>&1))"; fi
+  # The VM's /bin is the link below, not a copy of the tree's (the image's
+  # bin -> system/bin, which toybox's cp -R, given the link, followed).
   mkdir -p "$v/data/local/tmp"
   cp "$BT" "$v/data/local/tmp/mos-bindertest" && chmod 755 "$v/data/local/tmp/mos-bindertest"
   for p in $PARTS; do [ -e "$G/$p" ] && ln -s "$G/$p" "$v/$p"; done
