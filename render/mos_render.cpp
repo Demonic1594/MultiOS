@@ -8,7 +8,8 @@
 // the host's EGL and GLES (egl2egl: Mesa on a Linux machine; the phone's own
 // driver later), and composes the guest's display itself (host composition):
 // the frames go to the app that shows the VM (.mos/display:
-// runtime/display_proto.h), and twice a second to .mos/screen.png.
+// runtime/display_proto.h), and to .mos/screen.png twice a second and when
+// the screen holds still.
 //
 //   mos-render [-s WIDTHxHEIGHT] LISTEN_FD LIFE_FD DIR
 //
@@ -48,6 +49,7 @@
 #include <zlib.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -126,6 +128,16 @@ static bool recv_all(int fd, void *p, size_t n) {
 // own ydir describes its argument, which async readback leaves empty). One
 // thread, out(), does that for each frame someone wants: straight into a
 // free slot of the app's shared memory, and a copy for the PNG.
+//
+// That ring runs a frame behind (ReadbackWorkerGl: the frame read back at a
+// post is the one before it), so when the guest stops drawing, the last frame
+// it showed has not been read: a screen that changed once and then held (the
+// home screen replacing "Phone is starting...") would stay one frame old, in
+// the window and in screen.png, until the next change. So once no frame has
+// come for SETTLE_MS, out() flushes the pipeline, which makes the last frame
+// readable and posts it again (the renderer's FlushReadPixelPipeline, as the
+// emulator's screen recorder does), and that frame always goes to screen.png.
+// A new app gets the screen the same way at once, not at the next change.
 static const gfxstream::RendererPtr *renderer;
 static std::atomic<unsigned long> frames;
 static int disp_w, disp_h;  // the display's size (main)
@@ -133,6 +145,9 @@ static int disp_w, disp_h;  // the display's size (main)
 static std::mutex out_lock;
 static std::condition_variable out_cv;
 static bool out_frame;  // a frame was shown since out() last looked
+static bool out_again;  // a new app: it wants the frame on the screen now
+static const int SETTLE_MS = 100;
+static thread_local bool flushing, flushed;  // out() flushing: on_post is that frame again
 
 // The app showing the display: its connection and the frames' shared memory
 // (gone when the last of the display thread and out() lets go of it).
@@ -214,53 +229,84 @@ static void saver() {
   }
 }
 
+// One frame to whoever wants it: the app (a free slot) and, when SHOT,
+// screen.png. False if the app missed it (it held every slot).
+static bool deliver(unsigned long seq, bool shot, std::vector<unsigned char> &px) {
+  const size_t bytes = px.size();
+  std::shared_ptr<App> a;
+  int slot = -1;
+  bool want;
+  {
+    std::lock_guard<std::mutex> g(app_lock);
+    want = app != nullptr;
+    for (unsigned i = 0; app && i < DISPLAY_SLOTS; i++) {
+      if (!app->held[i]) {
+        slot = (int)i;
+        app->held[i] = true;
+        a = app;
+        break;
+      }
+    }
+  }
+  if (!a && !shot) return !want;  // no one wants this frame (or the app holds every slot)
+  unsigned char *dst = a ? a->mem + (size_t)slot * a->slot_bytes : px.data();
+  (*renderer)->getReadPixelsCallback()(dst, (uint32_t)bytes, 0);
+  if (shot) {
+    std::lock_guard<std::mutex> g(shot_lock);
+    shot_px.assign(dst, dst + bytes);
+    shot_wanted = true;
+    shot_cv.notify_one();
+  }
+  if (a) {
+    struct display_msg m = {DISPLAY_FRAME, (uint32_t)slot, (uint32_t)seq, 0};
+    std::lock_guard<std::mutex> g(app_lock);
+    if (send(a->fd, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m) a->sent++;
+    else a->held[slot] = false;  // gone: the display thread will see it
+  }
+  return a || !want;
+}
+
 static void out() {
-  const size_t bytes = (size_t)disp_w * disp_h * 4;
-  std::vector<unsigned char> px(bytes);
+  std::vector<unsigned char> px((size_t)disp_w * disp_h * 4);
   struct timespec last = {0, 0};
+  bool settled = true;  // the last frame shown has been read (or none came)
   for (;;) {
+    bool flush;
     {
       std::unique_lock<std::mutex> g(out_lock);
-      out_cv.wait(g, [] { return out_frame; });
-      out_frame = false;
+      auto ready = [] { return out_frame || out_again; };
+      if (settled) out_cv.wait(g, ready);
+      else out_cv.wait_for(g, std::chrono::milliseconds(SETTLE_MS), ready);
+      flush = !out_frame;  // no new frame: the screen held still, or a new app wants it
+      out_frame = out_again = false;
     }
-    unsigned long seq = frames.load();
+    if (flush && !frames.load()) continue;  // nothing on the screen yet
+    if (flush) {  // the last frame, read at last
+      flushing = true;
+      flushed = false;
+      (*renderer)->getFlushReadPixelPipeline()(0);
+      flushing = false;
+      clock_gettime(CLOCK_MONOTONIC, &last);
+      // Again after SETTLE_MS if the app had no free slot for it.
+      settled = !flushed || deliver(frames.load(), true, px);
+      continue;
+    }
+    // A post comes once each buffer of the ring has been read into
+    // (ReadbackWorkerGl's OK_READY_FOR_READ): from here a flush has a frame.
+    settled = false;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     bool shot = (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 >= 500;
-    std::shared_ptr<App> a;
-    int slot = -1;
-    {
-      std::lock_guard<std::mutex> g(app_lock);
-      for (unsigned i = 0; app && i < DISPLAY_SLOTS; i++) {
-        if (!app->held[i]) {
-          slot = (int)i;
-          app->held[i] = true;
-          a = app;
-          break;
-        }
-      }
-    }
-    if (!a && !shot) continue;  // no one wants this frame (or the app holds every slot)
-    unsigned char *dst = a ? a->mem + (size_t)slot * a->slot_bytes : px.data();
-    (*renderer)->getReadPixelsCallback()(dst, (uint32_t)bytes, 0);
-    if (shot) {
-      last = now;
-      std::lock_guard<std::mutex> g(shot_lock);
-      shot_px.assign(dst, dst + bytes);
-      shot_wanted = true;
-      shot_cv.notify_one();
-    }
-    if (a) {
-      struct display_msg m = {DISPLAY_FRAME, (uint32_t)slot, (uint32_t)seq, 0};
-      std::lock_guard<std::mutex> g(app_lock);
-      if (send(a->fd, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)sizeof m) a->sent++;
-      else a->held[slot] = false;  // gone: the display thread will see it
-    }
+    if (shot) last = now;
+    deliver(frames.load(), shot, px);
   }
 }
 
 static void on_post(void *, uint32_t display, int w, int h, int, int format, int type, unsigned char *) {
+  if (flushing) {  // out()'s flush, on its own thread: the last frame again, now readable
+    flushed = display == 0;
+    return;
+  }
   unsigned long n = ++frames;
   if (n == 1) say("first frame: display %u, %dx%d (format %#x, type %#x)", display, w, h, format, type);
   else if (n % 100 == 0) say("%lu frames", n);
@@ -348,8 +394,13 @@ static void display(int lfd) {
         continue;
       }
       say("display: an app connected (%dx%d)%s", disp_w, disp_h, cur ? ", in place of the last one" : "");
-      std::lock_guard<std::mutex> g(app_lock);
-      app = cur = a;
+      {
+        std::lock_guard<std::mutex> g(app_lock);
+        app = cur = a;
+      }
+      std::lock_guard<std::mutex> g(out_lock);  // out(): the screen as it is, for it
+      out_again = true;
+      out_cv.notify_one();
     }
   }
 }

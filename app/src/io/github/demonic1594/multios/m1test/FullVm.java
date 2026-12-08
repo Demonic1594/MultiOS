@@ -256,16 +256,99 @@ final class FullVm {
       for (String l : sqlite) line("  " + l);
       line(main.saveFileToDownloads(log, "multios-vm" + vm.id + "-logcat.txt", "text/plain"));
     }
-    if (main.shown() == vm) {
+    Vms.Vm shown = main.shown();
+    if (shown == vm) {
       line(String.format(Locale.ROOT, "[INFO] frames the window showed: %d (%.1f a second); the last one %.1f%% lit",
           display.frames(), display.fps(), 100 * display.litFraction()));
+    } else {
+      line("[INFO] the window shows " + (shown == null ? "no VM" : shown.name) + " now, not this one");
     }
-    File png = new File(tree, ".mos/screen.png");  // the renderer's, twice a second
+    reportMemory();
+    File png = new File(tree, ".mos/screen.png");  // the renderer's: twice a second, and the frame a still screen holds
     if (png.isFile()) line(main.saveFileToDownloads(png, "multios-vm" + vm.id + "-screen.png", "image/png"));
     line(stopping ? "the VM is powered off"
         : "the VM keeps running: \"Show\" puts it in the window; \"Stop\" powers it off");
     // Now, not only at "Stop": the report can be sent while the VM is in use.
     line(main.saveOutputToDownloads("multios-full-out.txt"));
+  }
+
+  /**
+   * The VM's memory: its processes (mos-run's, from the VM's init up: init, the renderer and the
+   * rest) and their PSS, which shares the pages two VMs both map (the shared tree's) between them;
+   * RSS for a process whose PSS can't be read. And what the phone has left.
+   */
+  private void reportMemory() {
+    int init = 0;
+    try (FileInputStream in = new FileInputStream(new File(tree, ".mos/vmstate"))) {
+      byte[] b = new byte[32];  // struct vmstate (runtime/owner.c): init_pid at 28, little-endian
+      if (in.read(b) == 32) init = (b[28] & 0xff) | (b[29] & 0xff) << 8 | (b[30] & 0xff) << 16 | (b[31] & 0xff) << 24;
+    } catch (IOException e) {
+      // none: said below
+    }
+    if (init <= 0) {
+      line("[INFO] memory: the VM's init is unknown (.mos/vmstate)");
+      return;
+    }
+    java.util.Map<Integer, List<Integer>> kids = new java.util.HashMap<>();
+    int top = init;
+    File[] procs = new File("/proc").listFiles();
+    for (File f : procs == null ? new File[0] : procs) {
+      int pid;
+      try {
+        pid = Integer.parseInt(f.getName());
+      } catch (NumberFormatException e) {
+        continue;
+      }
+      int pp = ppid(pid);
+      if (pp > 0) kids.computeIfAbsent(pp, k -> new ArrayList<>()).add(pid);
+      if (pid == init && pp > 0 && pp != android.os.Process.myPid()) top = pp;  // mos-run
+    }
+    long pss = 0, rss = 0;
+    int n = 0, byRss = 0;
+    java.util.ArrayDeque<Integer> todo = new java.util.ArrayDeque<>();
+    todo.add(top);
+    while (!todo.isEmpty()) {
+      int pid = todo.poll();
+      List<Integer> k = kids.get(pid);
+      if (k != null) todo.addAll(k);
+      long kb = statusKb("/proc/" + pid + "/smaps_rollup", "Pss:");
+      if (kb < 0) {
+        kb = statusKb("/proc/" + pid + "/status", "VmRSS:");
+        if (kb < 0) continue;  // gone
+        byRss++;
+        rss += kb;
+      } else {
+        pss += kb;
+      }
+      n++;
+    }
+    long avail = statusKb("/proc/meminfo", "MemAvailable:"), total = statusKb("/proc/meminfo", "MemTotal:");
+    line(String.format(Locale.ROOT, "[INFO] memory: %d processes, %d MB (PSS%s); the phone has %d MB of %d MB available",
+        n, (pss + rss) >> 10, byRss > 0 ? "; RSS for " + byRss + " of them" : "", avail >> 10, total >> 10));
+  }
+
+  /** A process's parent, from /proc/PID/stat (after the name, which may hold anything); 0 if gone. */
+  private static int ppid(int pid) {
+    try {
+      String st = Main.readText(new File("/proc/" + pid + "/stat"));  // null if gone
+      String[] f = st.substring(st.lastIndexOf(')') + 2).split(" ", 3);
+      return Integer.parseInt(f[1]);
+    } catch (RuntimeException e) {
+      return 0;
+    }
+  }
+
+  /** The kB of the line starting KEY in a /proc file like status or meminfo; -1 if none. */
+  private static long statusKb(String path, String key) {
+    try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(path),
+        StandardCharsets.UTF_8))) {
+      for (String l; (l = r.readLine()) != null; ) {
+        if (l.startsWith(key)) return Long.parseLong(l.substring(key.length()).trim().split("\\s+")[0]);
+      }
+    } catch (IOException | RuntimeException e) {
+      // unreadable or gone
+    }
+    return -1;
   }
 
   /** The guest's init logs each service that dies: which ones did, how often, and how. */
