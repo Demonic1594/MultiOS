@@ -69,6 +69,7 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
   /** Show the display whose socket is at path (a VM's .mos/display). */
   synchronized void start(String path) {
     stop();
+    clear();  // never another VM's last frame: black until this one's first
     frames = 0;
     touches = 0;
     brightest = 0;
@@ -221,6 +222,19 @@ final class VmDisplay extends SurfaceView implements SurfaceHolder.Callback {
       off += r;
     }
     return ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
+  }
+
+  /** Drop the last frame and paint the window black. */
+  private void clear() {
+    synchronized (drawLock) {
+      last = null;
+      if (!surfaceReady) return;
+      SurfaceHolder holder = getHolder();
+      Canvas c = holder.lockHardwareCanvas();
+      if (c == null) return;
+      c.drawColor(Color.BLACK);
+      holder.unlockCanvasAndPost(c);
+    }
   }
 
   private void draw() {
