@@ -1668,7 +1668,70 @@ static int recv_msg(int sock, struct mb_req *rq, int *fds, int *nfds) {
 #define MAX_JOINED 64
 static int joined[MAX_JOINED];
 
+// ---- state dump (SIGUSR1, into MOS_BINDER_LOG): the kernel driver's debugfs "state" ----------
+static volatile sig_atomic_t dump_wanted;
+static void on_usr1(int sig) {
+  (void)sig;
+  dump_wanted = 1;
+}
+static int count_list(const struct list *l) {
+  int n = 0;
+  for (const struct list *e = l->next; e != l; e = e->next) n++;
+  return n;
+}
+static void dump_work(const char *what, const struct list *l) {
+  for (const struct list *e = l->next; e != l; e = e->next) {
+    const struct work *w = container_of(e, struct work, entry);
+    if (w->type == W_TRANSACTION) {
+      const struct transaction *t = container_of(w, struct transaction, work);
+      LOG("      %s: transaction code %u flags %#x from %d:%d need_reply %d", what, t->code, t->flags,
+          t->from ? t->from->pid : t->sender_pid, t->from ? t->from->tid : 0, t->need_reply);
+    } else {
+      LOG("      %s: work type %d", what, w->type);
+    }
+  }
+}
+static void dump_state(void) {
+  LOG("---- state ----");
+  struct list *pos, *tmp;
+  list_for_each_safe(pos, tmp, &procs) {
+    struct proc *p = container_of(pos, struct proc, entry);
+    LOG("proc %d ctx %d%s: todo %d, waiting threads %d, max %d requested %d started %d", p->pid, p->ctx,
+        p->dead ? " dead" : "", count_list(&p->todo), count_list(&p->waiting_threads), p->max_threads,
+        p->requested_threads, p->requested_threads_started);
+    dump_work("proc todo", &p->todo);
+    struct list *tp, *tt;
+    list_for_each_safe(tp, tt, &p->threads) {
+      struct thread *th = container_of(tp, struct thread, proc_entry);
+      LOG("  thread %d%s: looper %#x parked %d (flags %#x) waiting %d wake_sent %d scheduled %d process_todo %d "
+          "need_return %d todo %d",
+          th->tid, th == p->primary ? " (primary)" : "", th->looper, th->parked, th->park_flags,
+          !list_empty(&th->waiting_entry), th->wake_sent, th->scheduled, th->process_todo, th->need_return,
+          count_list(&th->todo));
+      dump_work("todo", &th->todo);
+      for (struct transaction *t = th->stack; t;) {
+        LOG("    stack: code %u flags %#x %d:%d -> %d:%d", t->code, t->flags, t->from ? t->from->pid : 0,
+            t->from ? t->from->tid : 0, t->to_thread ? t->to_thread->pid : (t->to_proc ? t->to_proc->pid : 0),
+            t->to_thread ? t->to_thread->tid : 0);
+        t = t->from == th ? t->from_parent : t->to_parent;
+      }
+    }
+    struct list *np, *nt;
+    list_for_each_safe(np, nt, &p->nodes) {
+      struct node *nd = container_of(np, struct node, proc_entry);
+      if (nd->has_async_transaction || !list_empty(&nd->async_todo))
+        LOG("  node %llu: async in flight %d, queued %d", (unsigned long long)nd->id, nd->has_async_transaction,
+            count_list(&nd->async_todo));
+    }
+  }
+  LOG("---- end ----");
+}
+
 static void serve(int ctl, int lsock) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_usr1;  // no SA_RESTART: epoll_wait returns
+  sigaction(SIGUSR1, &sa, NULL);
   list_init(&procs);
   list_init(&dead_nodes);
   list_init(&wake_threads);
@@ -1685,6 +1748,10 @@ static void serve(int ctl, int lsock) {
   for (;;) {
     struct epoll_event evs[32];
     int n = epoll_wait(epfd, evs, 32, -1);
+    if (dump_wanted) {
+      dump_wanted = 0;
+      dump_state();
+    }
     if (n < 0) {
       if (errno == EINTR) continue;
       break;

@@ -617,15 +617,23 @@ RT_NOSSP long rt_binder_mmap(const long a[6]) {
 }
 
 // Close a binder fd (lock held): the broker sees its connections close.
+// The guest closed its binder fd. As the driver's flush on close wakes the
+// process's threads that wait in BINDER_WRITE_READ (libbinder then finds its
+// fd gone and leaves the thread pool: IPCThreadState::stopProcess, as
+// bootanimation does when it ends), shut each connection down before closing
+// it: a thread blocked reading its socket wakes (end of file: -EIO), where a
+// close alone would leave it asleep, and the process with it.
 RT_NOSSP static void drop_proc(struct bproc *p) {
   for (int i = 0; i < MAX_THREAD; i++) {
     struct bthread *t = &threads[i];
     if (t->fd != p->fd) continue;
+    SYS(__NR_shutdown, t->sock, SHUT_RDWR, 0, 0, 0, 0);
     if (t->sock != t->fd) rt_close(t->sock);
     rt_munmap(t->stage, MB_STAGE_SIZE);
     t->fd = 0;
   }
   if (p->memfd) rt_close(p->memfd);
+  SYS(__NR_shutdown, p->fd, SHUT_RDWR, 0, 0, 0, 0);  // the opener's, if no thread entry had it
   rt_close(p->fd);
   p->fd = 0;
 }

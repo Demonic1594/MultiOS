@@ -272,8 +272,11 @@ Full design: `docs/DESIGN.md`.
    VM (`Profile.java`: model, brand, device, manufacturer, fingerprint,
    serial, GPU strings) written to the VM's `debug_ramdisk/adb_debug.prop`,
    `.mos/proc/cmdline` and `.mos/gpu` before each start
-   (`render/gfxstream-strings.patch` for the GPU). Next: the phone check,
-   then 2b (IMEI/MEID through a modem stand-in); then reset as a new device.
+   (`render/gfxstream-strings.patch` for the GPU); checked on the phone (two
+   VMs, two phones, a profile changed). A binder fix came with it: closing a
+   binder fd now wakes the process's other threads (the boot animation's
+   process stayed, and Android waited 30 s for it). Next: 2b (IMEI/MEID
+   through a modem stand-in); then reset as a new device.
 3. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.
@@ -304,7 +307,12 @@ screen; M5 the P0 identity features.
   uid like 10105 can reach, `chown -R` it, and run the tests under
   `setpriv --reuid=10105 --regid=10105 --clear-groups`. Init's log is
   `GUEST_DIR/.mos/kmsg`.
-  `MOS_BINDER_LOG=FILE` makes the broker log there.
+  `MOS_BINDER_LOG=FILE` makes the broker log there, and `kill -USR1` of the
+  `mos-binderd` process writes its state there (each process's threads:
+  parked or not, their todo work and transaction stacks; the driver's
+  debugfs `state`). `tools/guest-bt.sh PID` gives a guest process's
+  backtraces with the guest's symbols (gdb, as root). Together they found
+  the 30 s boot stall (`docs/M5.md`, "A boot that waited 30 s").
 - Test app: `ci/apk.sh x86_64|arm64` after the above (needs a JDK; downloads
   pinned SDK build-tools and platform 37, ~130 MB, into build/android-sdk).
 - Every function the SIGSYS handler can reach must be `RT_NOSSP` (and use

@@ -168,6 +168,7 @@ final class Profile {
     m.put("ro.build.fingerprint", get("fingerprint"));
     for (String part : PARTS) m.put("ro." + part + ".build.fingerprint", get("fingerprint"));
     m.put("ro.bootimage.build.fingerprint", get("fingerprint"));
+    m.put("ro.build.characteristics", "nosdcard");  // the image says "emulator"; these phones, nosdcard
     if (fp.length >= 8) {
       m.put("ro.build.id", fp[4]);
       m.put("ro.build.display.id", fp[4] + " " + fp[7]);

@@ -333,6 +333,41 @@ final class FullVm {
     long avail = statusKb("/proc/meminfo", "MemAvailable:"), total = statusKb("/proc/meminfo", "MemTotal:");
     line(String.format(Locale.ROOT, "[INFO] memory: %d processes, %d MB (PSS%s); the phone has %d MB of %d MB available",
         n, (pss + rss) >> 10, byRss > 0 ? "; RSS for " + byRss + " of them" : "", avail >> 10, total >> 10));
+    reportChildLimit();
+  }
+
+  /**
+   * Android (12L and later) kills an app's child processes past 32 for all apps together, and
+   * those that use much CPU in the background: each of the VM's processes is one. Developer
+   * options' "Disable child process restrictions" turns that off (docs/DESIGN.md, "Process
+   * killer"); it is the feature flag settings_enable_monitor_phantom_procs, which Settings.Global
+   * or the flag's override property hold.
+   */
+  private void reportChildLimit() {
+    String flag = "settings_enable_monitor_phantom_procs", v = null, from = null;
+    try {
+      v = android.provider.Settings.Global.getString(main.getContentResolver(), flag);
+      from = "Settings.Global";
+    } catch (RuntimeException e) {
+      // an app may not read it (targetSdk 31 and later): the property, then
+    }
+    if (v == null || v.isEmpty()) {
+      try {
+        Process p = new ProcessBuilder("/system/bin/getprop", "persist.sys.fflag.override." + flag)
+            .redirectErrorStream(true).start();
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        Main.copy(p.getInputStream(), o);
+        p.waitFor(5, TimeUnit.SECONDS);
+        v = o.toString("UTF-8").trim();
+        from = "persist.sys.fflag.override." + flag;
+      } catch (Exception e) {
+        v = null;
+      }
+    }
+    String state = "false".equals(v) ? "off: \"Disable child process restrictions\" is on (" + from + " " + v + ")"
+        : "true".equals(v) ? "on (" + from + " " + v + "): Android may kill the VM's processes; turn on Developer options, \"Disable child process restrictions\""
+        : "on unless \"Disable child process restrictions\" (Developer options) is (" + flag + " unset or unreadable)";
+    line("[INFO] Android's limit on an app's child processes: " + state);
   }
 
   /** A process's parent, from /proc/PID/stat (after the name, which may hold anything); 0 if gone. */
