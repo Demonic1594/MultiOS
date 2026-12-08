@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MultiOS M1 test app: runs tests/m1.sh from inside an ordinary app, in the
+     SELinux domain and seccomp filter an app targeting a current SDK gets.
+     Built by ci/apk.sh without Gradle; SDK levels, version and debuggable
+     (for `run-as` in CI) come from aapt2 flags there. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.demonic1594.multios.m1test">
+    <!-- The VMs fetch Google's emulator system image (Vms). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- extractNativeLibs: mos-run, mos-render and mos-unpack ship as
+         lib/<abi>/libmosrun.so, libmosrender.so and libmosunpack.so and must be
+         unpacked to the native library dir, the one place an app may execve. -->
+    <application
+        android:label="MultiOS tests"
+        android:allowBackup="false"
+        android:extractNativeLibs="true">
+        <activity
+            android:name=".Main"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

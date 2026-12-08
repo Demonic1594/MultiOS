@@ -1,0 +1,237 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (Android NDK + host)
+        run: ci/build.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/gfxstream-android
+            !build/gfxstream-android/out-*
+          key: gfxstream-android-${{ hashFiles('render/build.sh', 'render/gfxstream-android.patch', 'render/gfxstream-strings.patch') }}
+      - name: Build mos-render for Android (gfxstream with the NDK)
+        run: |
+          sudo apt-get install -y -q ninja-build
+          render/build.sh android-x86_64
+          render/build.sh android-arm64
+      - name: M0 probe on x86_64 Linux
+        run: cd build && ./probe-host
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/guest-x86_64.tar.gz
+            build/overlay-x86_64.tar.gz
+          key: guest-x86_64-${{ hashFiles('tools/mkguest.py', 'tools/unpack.c', 'ci/guest.sh') }}
+      - name: Build Android 12 x86_64 guest tree (and check mos-unpack against it)
+        run: test -f build/guest-x86_64.tar.gz -a -f build/overlay-x86_64.tar.gz || ci/guest.sh x86_64
+      - name: M1 loader test on x86_64 Linux
+        run: |
+          mkdir -p build/guest && tar -xzf build/guest-x86_64.tar.gz -C build/guest
+          sh tests/m1.sh build/mos-run-host build/guest
+      - name: M2 binder test on x86_64 Linux
+        run: sh tests/m2.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
+      - name: M2b guest init test on x86_64 Linux
+        run: sh tests/m2b.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
+      - name: M5 shared tree and socket names test on x86_64 Linux
+        run: sh tests/m5.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
+      - uses: actions/cache@v4
+        with:
+          path: build/android-sdk
+          key: android-sdk-${{ hashFiles('ci/apk.sh') }}
+      - name: Build the test app (x86_64, for the emulator)
+        run: ci/apk.sh x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-android-arm64
+          path: build/probe-android-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-x86_64
+          path: |
+            build/probe-android-x86_64
+            build/mos-run-android-x86_64
+            build/mos-bindertest-android-x86_64
+            build/mos-render-android-x86_64
+            build/mos-unpack-android-x86_64
+            build/guest-x86_64.tar.gz
+            build/overlay-x86_64.tar.gz
+            build/multios-test-x86_64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mos-run-android-arm64
+          path: |
+            build/mos-run-android-arm64
+            build/mos-bindertest-android-arm64
+            build/mos-render-android-arm64
+            build/mos-unpack-android-arm64
+
+  # M3 step 2: the VM's renderer (gfxstream's host renderer, render/build.sh)
+  # on Mesa's llvmpipe, and the guest's own EGL coming up on it.
+  renderer-x86_64:
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build and EGL dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build zlib1g-dev libegl-dev libgles-dev libegl-mesa0 libgl1-mesa-dri
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/gfxstream
+            !build/gfxstream/out
+          key: gfxstream-x86_64-${{ hashFiles('render/build.sh', 'render/gfxstream-strings.patch') }}
+      - name: Build mos-render (gfxstream, once per pinned commits)
+        run: render/build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-x86_64
+          path: build
+      - name: M2b with the renderer on x86_64 Linux
+        run: |
+          cc -O2 -Wall -Wextra -Werror -fPIE -pie -o build/mos-run-host runtime/*.c
+          mkdir -p build/guest && tar -xzf build/guest-x86_64.tar.gz -C build/guest
+          chmod +x build/mos-bindertest-android-x86_64
+          MOS_RENDER="$PWD/build/mos-render" sh tests/m2b.sh build/mos-run-host build/guest build/mos-bindertest-android-x86_64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renderer-logs
+          path: |
+            build/guest/.mos/render.log
+            build/guest/.mos/pipe.log
+          if-no-files-found: ignore
+
+  linux-arm64:
+    # mos-bindertest (an Android program) comes from the x86_64 job: the NDK
+    # has no arm64 Linux host.
+    needs: linux-x86_64
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mos-run-android-arm64
+          path: build
+      - name: Build (host)
+        run: |
+          mkdir -p build
+          cc -O2 -Wall -Wextra -Werror -o build/probe-arm64 probe/probe.c
+          cc -O2 -Wall -Wextra -Werror -fPIE -pie -o build/mos-run-arm64 runtime/*.c
+      - name: M0 probe on ARM64 Linux
+        run: cd build && ./probe-arm64
+      - uses: actions/cache@v4
+        with:
+          path: |
+            build/guest-arm64.tar.gz
+            build/overlay-arm64.tar.gz
+          key: guest-arm64-${{ hashFiles('tools/mkguest.py', 'tools/unpack.c', 'ci/guest.sh') }}
+      - name: Build Android 12 arm64 guest tree (and check mos-unpack against it)
+        run: test -f build/guest-arm64.tar.gz -a -f build/overlay-arm64.tar.gz || ci/guest.sh arm64
+      - name: M1 loader test on ARM64 Linux (real arm64 Android binaries)
+        run: |
+          mkdir -p build/guest && tar -xzf build/guest-arm64.tar.gz -C build/guest
+          sh tests/m1.sh build/mos-run-arm64 build/guest
+      - name: M2 binder test on ARM64 Linux
+        run: sh tests/m2.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
+      - name: M2b guest init test on ARM64 Linux
+        run: sh tests/m2b.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
+      - name: M5 shared tree and socket names test on ARM64 Linux
+        run: sh tests/m5.sh build/mos-run-arm64 build/guest build/mos-bindertest-android-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-arm64
+          path: |
+            build/guest-arm64.tar.gz
+            build/overlay-arm64.tar.gz
+
+  # For the phone: the Termux kit (mos-run, guest tree, tests in one zip) and
+  # the test app (the same tests from inside an ordinary app).
+  phone-kit:
+    needs: [linux-x86_64, linux-arm64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mos-run-android-arm64
+          path: build
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-arm64
+          path: build
+      - name: Pack the Termux kit
+        run: |
+          mkdir kit-out
+          cp build/mos-run-android-arm64 kit-out/mos-run
+          cp build/mos-bindertest-android-arm64 kit-out/mos-bindertest
+          cp build/mos-render-android-arm64 kit-out/mos-render
+          cp build/guest-arm64.tar.gz kit/run.sh tests/m1.sh tests/m2.sh tests/m2b.sh tests/m5.sh kit-out/
+          ls -la kit-out
+      - uses: actions/cache@v4
+        with:
+          path: build/android-sdk
+          key: android-sdk-${{ hashFiles('ci/apk.sh') }}
+      # The phone app's signing key: made once, then kept here, so each build
+      # installs over the last one (and keeps the downloaded Android image).
+      # Never committed (the repository is public). No hashFiles: the key
+      # must outlive changes to ci/apk.sh.
+      - uses: actions/cache@v4
+        with:
+          path: build/signing
+          key: apk-signing-key-v1
+      - name: Build the test app (arm64)
+        run: ci/apk.sh arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multios-kit-android-arm64
+          path: kit-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multios-app-android-arm64
+          path: build/multios-test-arm64.apk
+
+  android-emulator:
+    needs: linux-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-x86_64
+          path: build
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: M0 probe + M1 loader + M2 binder + M2b init tests on Android 12 emulator (adb shell, then the test app, with the renderer too)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          arch: x86_64
+          target: default
+          script: ci/run-on-emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-output
+          path: |
+            build/emulator-*.txt
+            build/emulator-*.png
+          if-no-files-found: ignore
