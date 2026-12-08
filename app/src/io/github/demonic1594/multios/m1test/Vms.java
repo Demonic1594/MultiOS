@@ -183,7 +183,9 @@ final class Vms {
     File f = new File(v.dir, "profile");
     try {
       if (f.isFile()) {
-        v.profile = Profile.load(f);
+        Profile p = Profile.load(f);
+        if (p.fillIn()) p.save(f);  // made by an earlier version: what it lacks (an IMEI)
+        v.profile = p;
         return;
       }
     } catch (IOException e) {

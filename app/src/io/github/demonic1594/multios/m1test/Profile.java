@@ -15,12 +15,13 @@ import java.util.Map;
 
 /**
  * A VM's device identity (docs/M5.md, step 2): which phone it says it is (brand, manufacturer,
- * model, device, product name, board, an Android 12 fingerprint of that phone), its serial and its
- * GPU's name. Kept in the VM's directory as name=value lines ({@link #save}); at each start it is
- * written where the guest reads it ({@link #apply}): the props to the VM's
+ * model, device, product name, board, an Android 12 fingerprint of that phone), its serial, its
+ * IMEI and its GPU's name. Kept in the VM's directory as name=value lines ({@link #save}); at each
+ * start it is written where the guest reads it ({@link #apply}): the props to the VM's
  * /debug_ramdisk/adb_debug.prop, which init reads after every partition's build.prop, the serial
- * to its kernel command line (androidboot.serialno, the runtime's /proc/cmdline), the GPU's name
- * for its renderer (.mos/gpu). The Android ID needs nothing here: it comes with the VM's data.
+ * to its kernel command line (androidboot.serialno, the runtime's /proc/cmdline), the IMEI for its
+ * modem (.mos/modem, the pipe server's), the GPU's name for its renderer (.mos/gpu). The Android
+ * ID needs nothing here: it comes with the VM's data.
  *
  * <p>No Android classes: the dev machine runs this as is (docs/M5.md).
  */
@@ -28,9 +29,12 @@ final class Profile {
   /** A real phone: the fields its own Android 12 build reports. */
   static final class Device {
     final String label, brand, manufacturer, model, device, name, board, fingerprint, glVendor, glRenderer;
+    /** The first 8 digits of its IMEIs (type allocation codes). */
+    final String[] tacs;
 
     Device(String label, String manufacturer, String model, String board, String fingerprint,
-        String glVendor, String glRenderer) {
+        String glVendor, String glRenderer, String... tacs) {
+      this.tacs = tacs;
       this.label = label;
       this.manufacturer = manufacturer;
       this.model = model;
@@ -46,49 +50,73 @@ final class Profile {
     }
   }
 
+  // Type allocation codes, from open lists only: Osmocom's TAC database (tacdb.osmocom.org,
+  // CC-BY-SA 3.0) and Wikipedia's "Type Allocation Code" table. Neither has most of these phones:
+  // those borrow the code of their maker's nearest phone that has one (OSM_*, WP_*: the source).
+  private static final String WP_PIXEL_3A_XL = "35964309", OSM_PIXEL_3 = "35827609",
+      OSM_PIXEL_4 = "35293110", WP_PIXEL_4A = "35751110", WP_PIXEL_4A_B = "35751310",
+      OSM_ONEPLUS_GM1900 = "86122904";
+
   /**
    * The phones a profile can be. Fingerprints: MagiskHide Props Config's list of certified ones
-   * (common/prints.sh, MIT), their Android 12 builds; GPUs: each phone's chip.
+   * (common/prints.sh, MIT), their Android 12 builds; GPUs: each phone's chip; IMEI codes: above
+   * (a borrowed one is marked).
    */
   static final Device[] DEVICES = {
     new Device("Google Pixel 3", "Google", "Pixel 3", "blueline",
-        "google/blueline/blueline:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 630"),
+        "google/blueline/blueline:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 630",
+        OSM_PIXEL_3),
     new Device("Google Pixel 3 XL", "Google", "Pixel 3 XL", "crosshatch",
-        "google/crosshatch/crosshatch:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 630"),
+        "google/crosshatch/crosshatch:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 630",
+        OSM_PIXEL_3 /* borrowed */),
     new Device("Google Pixel 3a", "Google", "Pixel 3a", "sargo",
-        "google/sargo/sargo:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 615"),
+        "google/sargo/sargo:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 615",
+        WP_PIXEL_3A_XL /* borrowed */),
     new Device("Google Pixel 3a XL", "Google", "Pixel 3a XL", "bonito",
-        "google/bonito/bonito:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 615"),
+        "google/bonito/bonito:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 615",
+        WP_PIXEL_3A_XL),
     new Device("Google Pixel 4", "Google", "Pixel 4", "flame",
-        "google/flame/flame:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 640"),
+        "google/flame/flame:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 640",
+        OSM_PIXEL_4),
     new Device("Google Pixel 4 XL", "Google", "Pixel 4 XL", "coral",
-        "google/coral/coral:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 640"),
+        "google/coral/coral:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 640",
+        OSM_PIXEL_4 /* borrowed */),
     new Device("Google Pixel 4a", "Google", "Pixel 4a", "sunfish",
-        "google/sunfish/sunfish:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 618"),
+        "google/sunfish/sunfish:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 618",
+        WP_PIXEL_4A, WP_PIXEL_4A_B),
     new Device("Google Pixel 4a (5G)", "Google", "Pixel 4a (5G)", "bramble",
-        "google/bramble/bramble:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620"),
+        "google/bramble/bramble:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620",
+        WP_PIXEL_4A /* borrowed */),
     new Device("Google Pixel 5", "Google", "Pixel 5", "redfin",
-        "google/redfin/redfin:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620"),
+        "google/redfin/redfin:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620",
+        WP_PIXEL_4A /* borrowed */),
     new Device("Google Pixel 5a", "Google", "Pixel 5a", "barbet",
-        "google/barbet/barbet:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620"),
+        "google/barbet/barbet:12/SP1A.210812.015/7679548:user/release-keys", "Qualcomm", "Adreno (TM) 620",
+        WP_PIXEL_4A /* borrowed */),
     new Device("Google Pixel 6", "Google", "Pixel 6", "oriole",
-        "google/oriole/oriole:12/SD1A.210817.015.A4/7697517:user/release-keys", "ARM", "Mali-G78"),
+        "google/oriole/oriole:12/SD1A.210817.015.A4/7697517:user/release-keys", "ARM", "Mali-G78",
+        WP_PIXEL_4A /* borrowed */),
     new Device("Google Pixel 6 Pro", "Google", "Pixel 6 Pro", "raven",
-        "google/raven/raven:12/SD1A.210817.015.A4/7697517:user/release-keys", "ARM", "Mali-G78"),
+        "google/raven/raven:12/SD1A.210817.015.A4/7697517:user/release-keys", "ARM", "Mali-G78",
+        WP_PIXEL_4A /* borrowed */),
     new Device("OnePlus 9 (LE2115)", "OnePlus", "LE2115", "lahaina",
-        "OnePlus/OnePlus9/OnePlus9:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660"),
+        "OnePlus/OnePlus9/OnePlus9:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660",
+        OSM_ONEPLUS_GM1900 /* borrowed */),
     new Device("OnePlus 9 India (LE2111)", "OnePlus", "LE2111", "lahaina",
-        "OnePlus/OnePlus9_IND/OnePlus9:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660"),
+        "OnePlus/OnePlus9_IND/OnePlus9:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660",
+        OSM_ONEPLUS_GM1900 /* borrowed */),
     new Device("OnePlus 9 Pro (LE2125)", "OnePlus", "LE2125", "lahaina",
-        "OnePlus/OnePlus9Pro/OnePlus9Pro:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660"),
+        "OnePlus/OnePlus9Pro/OnePlus9Pro:12/SKQ1.210216.001/R.202109102211:user/release-keys", "Qualcomm", "Adreno (TM) 660",
+        OSM_ONEPLUS_GM1900 /* borrowed */),
     new Device("OnePlus 9 Pro India (LE2121)", "OnePlus", "LE2121", "lahaina",
-        "OnePlus/OnePlus9Pro_IND/OnePlus9Pro:12/SKQ1.210216.001/R.202109011609:user/release-keys", "Qualcomm", "Adreno (TM) 660"),
+        "OnePlus/OnePlus9Pro_IND/OnePlus9Pro:12/SKQ1.210216.001/R.202109011609:user/release-keys", "Qualcomm", "Adreno (TM) 660",
+        OSM_ONEPLUS_GM1900 /* borrowed */),
   };
 
   /** The fields, in the order the file and the list show them. */
   static final String[] KEYS = {
     "device_label", "brand", "manufacturer", "model", "device", "name", "board", "fingerprint", "serial",
-    "gl_vendor", "gl_renderer",
+    "imei", "gl_vendor", "gl_renderer",
   };
 
   /** The partitions whose ro.product.PART.* and ro.PART.build.fingerprint the image sets. */
@@ -116,6 +144,7 @@ final class Profile {
     p.values.put("board", d.board);
     p.values.put("fingerprint", d.fingerprint);
     p.values.put("serial", serial(d));
+    p.values.put("imei", imei(d));
     p.values.put("gl_vendor", d.glVendor);
     p.values.put("gl_renderer", d.glRenderer);
     return p;
@@ -132,6 +161,44 @@ final class Profile {
       for (int i = 0; i < 12; i++) b.append(alnum.charAt(RANDOM.nextInt(alnum.length())));
     }
     return b.toString();
+  }
+
+  /**
+   * An IMEI of that phone: one of its type allocation codes, 6 digits at random (the unit), and
+   * the check digit (Luhn's, as 3GPP TS 23.003 has it).
+   */
+  static String imei(Device d) {
+    StringBuilder b = new StringBuilder(d.tacs[RANDOM.nextInt(d.tacs.length)]);
+    for (int i = 0; i < 6; i++) b.append((char) ('0' + RANDOM.nextInt(10)));
+    return b.append(luhn(b)).toString();
+  }
+
+  /** The check digit of 14 digits: every second one doubled (its digits summed), to a multiple of 10. */
+  static char luhn(CharSequence digits) {
+    int sum = 0;
+    for (int i = 0; i < digits.length(); i++) {
+      int v = digits.charAt(i) - '0';
+      if (i % 2 == 1) v = v * 2 > 9 ? v * 2 - 9 : v * 2;
+      sum += v;
+    }
+    return (char) ('0' + (10 - sum % 10) % 10);
+  }
+
+  /** The phone it is, or null (a label no longer in the list). */
+  Device device() {
+    for (Device d : DEVICES) if (d.label.equals(get("device_label"))) return d;
+    return null;
+  }
+
+  /**
+   * A profile an earlier version made lacks fields added since (the IMEI): add them, of the phone
+   * it is. True if it added any (save it then).
+   */
+  boolean fillIn() {
+    Device d = device();
+    if (!get("imei").isEmpty() || d == null) return false;
+    values.put("imei", imei(d));
+    return true;
   }
 
   static Profile load(File f) throws IOException {
@@ -198,11 +265,64 @@ final class Profile {
     write(cmdline, String.join(" ", args) + "\n");
 
     write(new File(root, ".mos/gpu"), "vendor=" + get("gl_vendor") + "\nrenderer=" + get("gl_renderer") + "\n");
+
+    File modem = new File(root, ".mos/modem");  // no IMEI, no modem (the pipe server's)
+    if (!get("imei").isEmpty()) write(modem, "imei=" + get("imei") + "\n");
+    else modem.delete();
   }
 
   /** After the boot: init has read the props, and a guest app shouldn't find them. */
   static void hide(File root) {
     new File(root, "debug_ramdisk/adb_debug.prop").delete();
+  }
+
+  /**
+   * Settings' "Device name" (Settings.Global device_name) is the model the guest had at its first
+   * boot, kept in its data: the image's, or an earlier profile's. True if name is one of those (so
+   * not one the user gave it): a model from the shared tree's build.prop files, or a profile's.
+   */
+  static boolean stockName(String name, File shared) {
+    if (name.isEmpty() || name.equals("null")) return true;
+    for (Device d : DEVICES) if (d.model.equals(name)) return true;
+    for (String part : PARTS) {
+      for (String f : new String[] {part + "/build.prop", part + "/etc/build.prop"}) {
+        File bp = new File(shared, f);
+        if (!bp.isFile()) continue;
+        try {
+          for (String l : read(bp).split("\n")) {
+            int eq = l.indexOf('=');
+            if (eq > 0 && l.startsWith("ro.product.") && l.substring(0, eq).endsWith(".model")
+                && l.substring(eq + 1).trim().equals(name)) return true;
+          }
+        } catch (IOException e) {
+          // unreadable: not a model from it
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * The string in a `service call` reply after its status (a Parcel's String16: a length, then
+   * UTF-16 units two to each 32-bit word, as `service` prints them in hex), or "" (an error, null).
+   */
+  static String parcelString(String out) {
+    List<String> words = new ArrayList<>();
+    java.util.regex.Pattern word = java.util.regex.Pattern.compile("\\b[0-9a-fA-F]{8}\\b");
+    for (String l : out.split("\n")) {
+      java.util.regex.Matcher m = word.matcher(l.replaceAll("'[^']*'", " ").replaceAll("0x[0-9a-fA-F]+:", " "));
+      while (m.find()) words.add(m.group());
+    }
+    if (words.size() < 2 || !words.get(0).equals("00000000")) return "";
+    long n = Long.parseLong(words.get(1), 16);
+    if (n <= 0 || n > 256) return "";
+    StringBuilder b = new StringBuilder();
+    for (int i = 2; i < words.size() && b.length() < n; i++) {
+      long w = Long.parseLong(words.get(i), 16);
+      b.append((char) (w & 0xffff));
+      if (b.length() < n) b.append((char) (w >>> 16));
+    }
+    return b.length() == n ? b.toString() : "";
   }
 
   /** One line for the list. */

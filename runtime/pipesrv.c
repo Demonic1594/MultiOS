@@ -21,6 +21,8 @@
 //   GLProcessPipe    the 32-bit confirmation (100) in, a 64-bit process id out
 //   opengles         GLES and render-control calls
 //   refcount         a color buffer's handle in; the buffer goes when it closes
+//   modem            AT commands and their replies, a line each (the VM's
+//                    radio: below); the runtime opens it for the RIL
 //
 // The last three belong to the VM's renderer when it has one (mos-run -g):
 // the server hands those connections over whole (render_proto.h), with what
@@ -48,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -56,7 +59,7 @@
 #include <unistd.h>
 
 enum { MAXCONN = 512, BUFCAP = 4096 };
-enum { S_NAME, S_PROPS, S_SENSORS, S_MISC, S_PROC, S_GL, S_REF, S_IDLE, S_DRAIN, S_GONE };
+enum { S_NAME, S_PROPS, S_SENSORS, S_MISC, S_PROC, S_GL, S_REF, S_MODEM, S_IDLE, S_DRAIN, S_GONE };
 
 struct conn {
   int fd, svc, offered;  // offered: to the renderer already
@@ -108,8 +111,11 @@ static void qemud_send(struct conn *c, const char *msg, size_t n) {
   send_all(c, out, 4 + n);
 }
 
+static int has_modem(void) { return !faccessat(dir_fd, RT_MODEM_FILE, R_OK, 0); }
+
 // The VM's boot properties: .mos/boot-properties, one name=value per line
-// (tools/mkguest.py writes it).
+// (tools/mkguest.py writes it); and, when the VM has a modem, the port the
+// RIL opens for it (the emulator names its modem's virtio port the same way).
 static void list_boot_properties(struct conn *c) {
   int fd = openat(dir_fd, "boot-properties", O_RDONLY | O_CLOEXEC);
   FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
@@ -124,6 +130,11 @@ static void list_boot_properties(struct conn *c) {
   }
   if (f) fclose(f);
   else if (fd >= 0) close(fd);
+  if (has_modem()) {
+    static const char modem[] = "vendor.qemu.vport.modem=" RT_MODEM_DEV;
+    qemud_send(c, modem, sizeof modem - 1);
+    count++;
+  }
   qemud_send(c, "", 1);  // a lone NUL ends the list
   plog(c, "list: %d properties", count);
   end_stream(c);  // the emulator closes the client after the list
@@ -168,6 +179,152 @@ static void misc_message(struct conn *c, const char *m, size_t n) {
     misc_reply(c, "KO", 3);
     plog(c, "unknown message \"%.*s\"", (int)strnlen(m, n > 80 ? 80 : n), m);
   }
+}
+
+// ---- the modem -------------------------------------------------------------------------
+// The VM's radio (docs/M5.md, step 2b). The image's RIL (libcuttlefish-ril-2,
+// the emulator's reference-ril) opens the port vendor.qemu.vport.modem names
+// and talks AT commands to it, as to the emulator's modem simulator
+// (Cuttlefish's modem_simulator). This one is a phone with no SIM card:
+//
+//   AT+CGSN[=n]    the VM's IMEI (imei= in .mos/modem, from its profile)
+//   AT+CFUN        the radio's power, on and off
+//   AT+CPIN?       +CME ERROR: 10, no SIM; so are the SIM's own commands
+//   AT+CREG? etc.  not registered; AT+COPS? no operator; AT+CSQ no signal
+//   settings       OK (what the RIL sets up: echo, error format, reports)
+//   anything else  ERROR (the RIL takes that as a modem without it)
+//
+// The replies have the forms the RIL parses (its reference-ril.c) and the
+// simulator sends. Each command line ends with a CR; each reply line with
+// CR LF, the last one OK or an error. State is the VM's, not the
+// connection's: the RIL reopens the port after an error and finds the radio
+// as it left it. Each command is logged the first time it comes (by its name:
+// what comes before its "=").
+static struct {
+  int radio_on, creg, cgreg, cereg;  // the last two: the reports asked for (+CREG=n)
+  char seen[64][24];
+  int nseen;
+} modem;
+
+static void modem_imei(char *imei, size_t cap) {
+  imei[0] = 0;
+  int fd = openat(dir_fd, RT_MODEM_FILE, O_RDONLY | O_CLOEXEC);
+  FILE *f = fd >= 0 ? fdopen(fd, "r") : NULL;
+  char line[128];
+  while (f && fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (strncmp(line, "imei=", 5)) continue;
+    size_t k = 0;  // its digits; anything else, and it has none
+    for (const char *d = line + 5; *d && k + 1 < cap; d++, k++) imei[k] = *d >= '0' && *d <= '9' ? *d : 0;
+    imei[k] = 0;
+    if (strlen(imei) != k) imei[0] = 0;
+  }
+  if (f) fclose(f);
+  else if (fd >= 0) close(fd);
+}
+
+static int starts(const char *s, const char *pre) { return !strncmp(s, pre, strlen(pre)); }
+
+// One command (with its AT): its reply lines into out; returns the final
+// result: "OK", "ERROR" or "+CME ERROR: n".
+static const char *modem_one(struct conn *c, const char *cmd, char *out, size_t cap) {
+  size_t n = strlen(out);
+#define REPLY(...) (n += (size_t)snprintf(out + n, n < cap ? cap - n : 0, __VA_ARGS__))
+  static const char *const settings[] = {
+    "ATE", "ATQ", "ATV", "ATS0=", "AT+CMEE=", "AT+CCWA=", "AT+CMOD=", "AT+CMUT=", "AT+CSSN=",
+    "AT+COLP=", "AT+CSCS=", "AT+CUSD=", "AT+CGEREP=", "AT+CMGF=", "AT+COPS=3,", "AT+CLIP=",
+  };
+  if (!strcmp(cmd, "AT")) return "OK";
+  for (size_t i = 0; i < sizeof settings / sizeof *settings; i++)
+    if (starts(cmd, settings[i])) return "OK";
+  if (starts(cmd, "AT+CGSN")) {
+    char imei[32];
+    modem_imei(imei, sizeof imei);
+    if (!imei[0]) return "+CME ERROR: 100";
+    int what = cmd[7] == '=' ? atoi(cmd + 8) : 1;
+    // IMEI SV: the RIL doesn't ask (it reports "----"); 2 and 3 as the simulator answers.
+    if (what == 3) REPLY("01\r\n");
+    else REPLY("%s%s\r\n", imei, what == 2 ? "01" : "");
+    plog(c, "%s: %s", cmd, imei);
+    return "OK";
+  }
+  if (!strcmp(cmd, "AT+CFUN?")) {
+    REPLY("+CFUN: %d\r\n", modem.radio_on);
+    return "OK";
+  }
+  if (starts(cmd, "AT+CFUN=")) {
+    int on = atoi(cmd + 8) != 0;
+    if (on != modem.radio_on) plog(c, "radio %s", on ? "on" : "off");
+    modem.radio_on = on;
+    return "OK";
+  }
+  struct { const char *set, *ask, *name; int *n; } regs[] = {
+    {"AT+CREG=", "AT+CREG?", "+CREG", &modem.creg},
+    {"AT+CGREG=", "AT+CGREG?", "+CGREG", &modem.cgreg},
+    {"AT+CEREG=", "AT+CEREG?", "+CEREG", &modem.cereg},
+  };
+  for (size_t i = 0; i < sizeof regs / sizeof *regs; i++) {
+    if (starts(cmd, regs[i].set)) {
+      *regs[i].n = atoi(cmd + strlen(regs[i].set));
+      return "OK";
+    }
+    if (!strcmp(cmd, regs[i].ask)) {  // n, then 0: not registered, not searching
+      REPLY("%s: %d,0\r\n", regs[i].name, *regs[i].n);
+      return "OK";
+    }
+  }
+  if (!strcmp(cmd, "AT+COPS?")) {  // automatic selection, no operator
+    REPLY("+COPS: 0\r\n");
+    return "OK";
+  }
+  if (!strcmp(cmd, "AT+CSQ")) {  // the RIL's 22 values (RIL_SignalStrength_v12): none known
+    REPLY("+CSQ: 99,99,-1,-1,-1,-1,-1,99,-1,-1,-1,-1,-1,255,99,99,-1,-1,-1,-1,-1,-1\r\n");
+    return "OK";
+  }
+  if (!strcmp(cmd, "AT+CLCC")) return "OK";  // no calls
+  if (!strcmp(cmd, "AT+CMUT?")) {
+    REPLY("+CMUT: 0\r\n");
+    return "OK";
+  }
+  static const char *const sim[] = {
+    "AT+CPIN", "AT+CIMI", "AT+CICCID", "AT+CRSM", "AT+CSIM", "AT+CLCK", "AT+CPWD", "AT+CSCA",
+    "AT+CCHO", "AT+CCHC", "AT+CGLA", "AT+CNUM", "AT+CPINR", "AT+CSMS", "AT+CNMI", "AT+CMGS",
+  };
+  for (size_t i = 0; i < sizeof sim / sizeof *sim; i++)
+    if (starts(cmd, sim[i])) return "+CME ERROR: 10";  // SIM not inserted
+  return "ERROR";
+#undef REPLY
+}
+
+// A command line: AT, then one or more commands joined by ";" (AT+COPS=3,0;+COPS?).
+static void modem_line(struct conn *c, char *line) {
+  while (*line == ' ') line++;
+  if (!*line) return;
+  if (strncasecmp(line, "AT", 2)) {
+    plog(c, "not a command: \"%.40s\"", line);
+    return;
+  }
+  char key[sizeof modem.seen[0]];  // the command up to its "=": AT+CSCB=0,"4370" is AT+CSCB=
+  size_t kn = strcspn(line, "=");
+  snprintf(key, sizeof key, "%.*s", (int)(line[kn] ? kn + 1 : kn), line);
+  int fresh = 1;
+  for (int i = 0; i < modem.nseen; i++)
+    if (!strcmp(modem.seen[i], key)) fresh = 0;
+  if (fresh && modem.nseen < (int)(sizeof modem.seen / sizeof *modem.seen))
+    snprintf(modem.seen[modem.nseen++], sizeof modem.seen[0], "%s", key);
+  char out[1024] = "", cmd[160];
+  const char *result = "OK";
+  for (char *p = line + 2, *e; p; p = e) {
+    e = strchr(p, ';');
+    if (e) *e++ = 0;
+    snprintf(cmd, sizeof cmd, "AT%s", p);
+    result = modem_one(c, cmd, out, sizeof out);
+    if (strcmp(result, "OK")) break;
+  }
+  if (fresh) plog(c, "%s: %s", line, result);
+  size_t n = strlen(out);
+  snprintf(out + n, sizeof out - n, "%s\r\n", result);
+  send_all(c, out, strlen(out));
 }
 
 // ---- opengles -------------------------------------------------------------------------
@@ -233,6 +390,7 @@ static void start_service(struct conn *c, const char *name) {
   static const struct { const char *name; int svc; } svcs[] = {
     {"qemud:boot-properties", S_PROPS}, {"qemud:sensors", S_SENSORS},
     {"QemuMiscPipe", S_MISC}, {"GLProcessPipe", S_PROC}, {"opengles", S_GL}, {"refcount", S_REF},
+    {RT_MODEM_SERVICE, S_MODEM},
   };
   for (size_t i = 0; i < sizeof svcs / sizeof *svcs; i++)
     if (!strcmp(c->name, svcs[i].name)) {
@@ -292,6 +450,14 @@ static size_t handle(struct conn *c) {
       plog(c, "confirmation %d, process id %llu", (int)confirm, (unsigned long long)id);
       c->svc = S_IDLE;
       return sizeof confirm;
+    }
+    case S_MODEM: {
+      unsigned char *e = c->buf;
+      while (e < c->buf + c->n && *e != '\r' && *e != '\n') e++;
+      if (e == c->buf + c->n) return 0;
+      *e = 0;
+      modem_line(c, (char *)c->buf);
+      return (size_t)(e - c->buf) + 1;
     }
     case S_REF:  // the renderer's alone
       if (!hand_over(c)) return 0;

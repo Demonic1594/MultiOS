@@ -99,6 +99,8 @@ echo "  guest root $G"
 echo "== Setup =="
 mkdir -p "$G/data/local/tmp"
 cp "$BT" "$G/data/local/tmp/mos-bindertest" && chmod 755 "$G/data/local/tmp/mos-bindertest"
+IMEI=490154203237518  # 3GPP TS 23.003's example: the VM's modem answers with it
+printf 'imei=%s\n' "$IMEI" >"$G/.mos/modem"
 if [ ! -s "$G/linkerconfig/ld.config.txt" ]; then  # as tests/m1.sh does
   rm -rf "$G/linkerconfig" && mkdir -p "$G/linkerconfig"
   guest /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig >/dev/null
@@ -256,6 +258,14 @@ same "init's qemu-props set the VM's boot properties, from the pipe (qemud boot-
 i=0
 while [ $i -lt 20 ] && ! grep -q "QemuMiscPipe: heartbeat" "$G/.mos/pipe.log" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
 check "...and sent the host its heartbeat (QemuMiscPipe)" "$(cat "$G/.mos/pipe.log" 2>&1)" -F "QemuMiscPipe: heartbeat"
+# The VM's modem (docs/M5.md, step 2b): the server names its port among the
+# boot properties, for the RIL, and the port (the runtime's: a connection to
+# the server) answers AT commands with the VM's IMEI (.mos/modem); no SIM.
+same "...and named the VM's modem port, which the RIL opens (vendor.qemu.vport.modem)" \
+  "$(vm /system/bin/getprop vendor.qemu.vport.modem)" /dev/vport0p1
+same "the modem answers AT commands: the VM's IMEI (AT+CGSN), and no SIM (AT+CPIN?)" \
+  "$(vm /system/bin/sh -c 'exec 3<>/dev/vport0p1 && printf "AT+CGSN\r" >&3 && printf "AT+CPIN?\r" >&3 &&
+    timeout 2 cat <&3' | tr -d '\r' | tr '\n' ' ')" "$IMEI OK +CME ERROR: 10 "
 egl=$(vm /data/local/tmp/mos-bindertest egl)
 if [ -n "${MOS_RENDER:-}" ]; then
   rlog="mos-bindertest egl: $egl

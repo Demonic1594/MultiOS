@@ -275,8 +275,9 @@ Full design: `docs/DESIGN.md`.
    (`render/gfxstream-strings.patch` for the GPU); checked on the phone (two
    VMs, two phones, a profile changed). A binder fix came with it: closing a
    binder fd now wakes the process's other threads (the boot animation's
-   process stayed, and Android waited 30 s for it). Next: 2b (IMEI/MEID
-   through a modem stand-in); then reset as a new device.
+   process stayed, and Android waited 30 s for it). 2b: the IMEI through a
+   modem stand-in in the pipe server (no SIM), the device name following the
+   profile. Next: reset as a new device; Google on/off.
 3. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.

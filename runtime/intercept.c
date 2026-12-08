@@ -178,6 +178,8 @@ static const struct { const char *path; int ctx; } binder_dev[] = {
 // Other calls on these paths see /dev/null too. (init links qemu_pipe to
 // goldfish_pipe; the link's target is a host path, so both names are here.)
 static const char *const pipe_dev[] = {"/dev/goldfish_pipe", "/dev/qemu_pipe"};
+// The modem's port (rt.h): opened as a pipe connection to the server's
+// modem; other calls on it see /dev/null.
 // What a process's SELinux context (/proc/<pid>/attr/current) reads as. Not
 // the host's (that would give away the app sandbox), and some guest code
 // aborts if it reads nothing (servicemanager's getcon).
@@ -304,6 +306,10 @@ RT_NOSSP static int is_pipe_dev(const char *p) {
   for (size_t i = 0; i < sizeof pipe_dev / sizeof *pipe_dev; i++)
     if (seq(p, pipe_dev[i])) return 1;
   return 0;
+}
+
+RT_NOSSP static int is_modem_dev(const char *p) {
+  return p && p[0] == '/' && rt_root_fd >= 0 && seq(strip_lead(p), RT_MODEM_DEV);
 }
 
 // The goldfish address space device (asdev.c), in a VM.
@@ -492,7 +498,7 @@ RT_NOSSP static const char *map_path(const char *p, char *buf, size_t cap, int v
   if (!p || p[0] != '/') return p;
   p = strip_lead(p);
   if (virt && is_proc_exe(p)) return G.exe_host;
-  if (virt && (binder_ctx(p) >= 0 || is_pipe_dev(p) || is_as_dev(p))) return "/dev/null";
+  if (virt && (binder_ctx(p) >= 0 || is_pipe_dev(p) || is_modem_dev(p) || is_as_dev(p))) return "/dev/null";
   const char *pre = "", *rest = p;
   for (size_t i = 0; i < sizeof vm_files / sizeof *vm_files; i++)
     if (has_prefix(p, vm_files[i].path)) {
@@ -1070,6 +1076,7 @@ RT_NOSSP static long cgroup_rmdir(long dirfd, const char *path) {
 }
 
 RT_NOSSP static long pipe_open(long flags, char *b);
+RT_NOSSP static long modem_open(long flags, char *b);
 RT_NOSSP static int is_input_path(const char *p);
 RT_NOSSP static long input_open(const char *m, long flags, char *b);
 
@@ -1232,6 +1239,7 @@ RT_NOSSP static long do_open(long dirfd, const char *path, long flags, long mode
   int ctx = binder_ctx(path);
   if (ctx >= 0) return rt_binder_open(ctx, flags);
   if (is_pipe_dev(path)) return pipe_open(flags, b);
+  if (is_modem_dev(path)) return modem_open(flags, b);
   if (is_as_dev(path)) return rt_as_open(flags);
   if (is_lsm_attr(path)) return open_lsm_attr(flags);
   const char *se = in_selinuxfs(path);
@@ -1422,9 +1430,9 @@ RT_NOSSP static long sock_name_call(long nr, const long a[6], char *b) {
   return r;
 }
 
-// The goldfish pipe device, opened: a connection to the VM's pipe server.
-// No server (a VM of its own, or one powered off): no device.
-RT_NOSSP static long pipe_open(long flags, char *b) {
+// A connection to the VM's pipe server. No server (a VM of its own, or one
+// powered off): no device.
+RT_NOSSP static long pipe_connect(long flags, char *b) {
   if (!root_fd_prefix_len) return -ENOENT;
   long s = rt_syscall(__NR_socket, AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0, 0, 0, 0);
   if (s < 0) return s;
@@ -1438,7 +1446,27 @@ RT_NOSSP static long pipe_open(long flags, char *b) {
     rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
     return r == -ECONNREFUSED ? -ENOENT : r;  // -ENOENT also when nothing listens there
   }
-  rt_let_renderer_read();  // it may become a rendering connection (asdev.c)
+  return s;
+}
+
+// The goldfish pipe device, opened: a connection to the VM's pipe server.
+RT_NOSSP static long pipe_open(long flags, char *b) {
+  long s = pipe_connect(flags, b);
+  if (s >= 0) rt_let_renderer_read();  // it may become a rendering connection (asdev.c)
+  return s;
+}
+
+// The modem's port, opened: a pipe connection already naming the modem, so
+// the RIL's first bytes are its first AT command.
+RT_NOSSP static long modem_open(long flags, char *b) {
+  static const char name[] = "pipe:" RT_MODEM_SERVICE;  // with its NUL
+  long s = pipe_connect(flags, b);
+  if (s < 0) return s;
+  long w = rt_syscall(__NR_sendto, s, (long)name, sizeof name, MSG_NOSIGNAL, 0, 0);
+  if (w != (long)sizeof name) {
+    rt_syscall(__NR_close, s, 0, 0, 0, 0, 0);
+    return -ENOENT;
+  }
   return s;
 }
 

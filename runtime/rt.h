@@ -139,6 +139,14 @@ long rt_binder_close_range(unsigned long first, unsigned long last, long flags);
 // through the root fd by guest processes). The server starts with a boot.
 #define RT_PIPE_SOCK "pipe"
 int rt_pipesrv_start(const char *dir);
+// The VM's modem (docs/M5.md, step 2b): the port the image's RIL opens (the
+// pipe server names it in the boot property vendor.qemu.vport.modem, as the
+// emulator names its virtio console port), and the pipe service an open of
+// it connects to. The server offers it when the VM has an IMEI (RT_MODEM_FILE
+// in .mos/, imei=...).
+#define RT_MODEM_DEV "/dev/vport0p1"
+#define RT_MODEM_SERVICE "modem"
+#define RT_MODEM_FILE "modem"
 
 // ---- the goldfish address space device (asdev.c) ------------------------------
 // Each open is a memfd; the filter traps ioctl with these commands on any fd.

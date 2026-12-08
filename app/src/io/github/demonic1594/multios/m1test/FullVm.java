@@ -144,8 +144,22 @@ final class FullVm {
     line((booted ? "[PASS] " : "[FAIL] ") + "sys.boot_completed"
         + (booted ? " at " + took : " (not within " + BOOT_LIMIT_MS / 1000 + " s)"));
     setState(booted ? "running (booted in " + took + ")" : proc.isAlive() ? "running (not booted)" : "stopped");
+    if (booted) nameDevice();
     if (booted) SystemClock.sleep(AFTER_BOOT_MS);  // the launcher comes after boot_completed
     if (!stopping) report();
+  }
+
+  /**
+   * Settings' "Device name" is the model the guest had at its first boot (Profile.stockName): make
+   * it this profile's, unless the user gave it a name of their own.
+   */
+  private void nameDevice() {
+    Profile p = vm.profile;
+    if (p == null) return;
+    String name = attach("/system/bin/settings", "get", "global", "device_name").trim();
+    if (name.equals(p.get("model")) || !Profile.stockName(name, vms.shared)) return;
+    attach("/system/bin/settings", "put", "global", "device_name", p.get("model"));
+    line("[INFO] its device name was \"" + name + "\" (an earlier model's); now \"" + p.get("model") + "\"");
   }
 
   /** Waits for the VM to power off (after {@link #stop()} or by itself). */
@@ -416,8 +430,16 @@ final class FullVm {
     if (!gles.startsWith("GLES: " + p.get("gl_vendor") + ", " + p.get("gl_renderer") + ",")) {
       off.add("SurfaceFlinger's " + (gles.isEmpty() ? "GLES line is missing" : "\"" + clip(gles, 120) + "\""));
     }
+    // The IMEI as the framework has it from the modem (TelephonyManager.getDeviceId's call: the
+    // phone service's iphonesubinfo, method 1 in Android 12; root may ask).
+    String imei = Profile.parcelString(
+        attach("/system/bin/service", "call", "iphonesubinfo", "1", "s16", "com.android.shell"));
+    if (!imei.equals(p.get("imei"))) off.add("its IMEI is \"" + imei + "\", not \"" + p.get("imei") + "\"");
+    String name = attach("/system/bin/settings", "get", "global", "device_name").trim();
     line((off.isEmpty() ? "[PASS] " : "[FAIL] ") + "it is the device its profile says: " + p.summary() + ", serial "
-        + p.get("serial") + ", GPU " + p.get("gl_renderer") + (off.isEmpty() ? "" : "; but " + String.join("; ", off)));
+        + p.get("serial") + ", IMEI " + p.get("imei") + ", GPU " + p.get("gl_renderer")
+        + (off.isEmpty() ? "" : "; but " + String.join("; ", off)));
+    line("[INFO] its device name (Settings): " + name);
     line("[INFO] its Android ID: " + attach("/system/bin/settings", "get", "secure", "android_id").trim());
   }
 
