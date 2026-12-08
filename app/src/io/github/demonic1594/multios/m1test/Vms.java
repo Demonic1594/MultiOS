@@ -50,6 +50,7 @@ final class Vms {
     final int id;
     final File dir, root;
     volatile String name;
+    volatile Profile profile;  // the device it says it is (docs/M5.md, step 2)
     volatile FullVm runner;
     volatile String busy;  // what is being done to its files ("" or null: nothing)
 
@@ -94,6 +95,7 @@ final class Vms {
       }
     }
     vms.sort((a, b) -> Integer.compare(a.id, b.id));
+    for (Vm v : vms) loadProfile(v);
     // The single VM of earlier versions: VM 1, with its data. Its partitions become links to the
     // shared tree's when that is staged (stage(), before it boots).
     File old = new File(dir, "full");
@@ -105,6 +107,7 @@ final class Vms {
           Main.writeText(new File(v.dir, "name"), v.name);
         } catch (IOException ignored) {
         }
+        loadProfile(v);
         vms.add(v);
         main.line("(the VM of earlier versions, " + old + ", is now VM 1, with its data)");
       }
@@ -141,6 +144,7 @@ final class Vms {
     try {
       if (!v.dir.mkdirs()) throw new IOException("cannot create " + v.dir);
       Main.writeText(new File(v.dir, "name"), v.name);
+      loadProfile(v);
       makeRoot(v);
     } catch (Exception e) {
       synchronized (this) {
@@ -169,6 +173,36 @@ final class Vms {
     new ProcessBuilder("/system/bin/chmod", "-R", "u+w", d.getPath()).redirectErrorStream(true)
         .redirectOutput(new File("/dev/null")).start().waitFor();
     Main.exec("/system/bin/rm", "-rf", d.getPath());
+  }
+
+  /**
+   * Its profile (vms/ID/profile); a VM without one (made by an earlier version) gets a phone at
+   * random, as a new VM does.
+   */
+  private void loadProfile(Vm v) {
+    File f = new File(v.dir, "profile");
+    try {
+      if (f.isFile()) {
+        v.profile = Profile.load(f);
+        return;
+      }
+    } catch (IOException e) {
+      main.line("(" + v.name + ": its profile is unreadable (" + e + "); a new one)");
+    }
+    Profile p = Profile.make(null);
+    try {
+      p.save(f);
+    } catch (IOException e) {
+      main.line("(" + v.name + ": could not save its profile: " + e + ")");
+    }
+    v.profile = p;
+  }
+
+  /** A new identity, from its next start (not while it runs: the guest read the old one). */
+  void setProfile(Vm v, Profile p) throws IOException {
+    if (v.running()) throw new IOException(v.name + " is running: stop it first");
+    p.save(new File(v.dir, "profile"));
+    v.profile = p;
   }
 
   void rename(Vm v, String name) throws IOException {

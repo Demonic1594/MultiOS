@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Build mos-render (render/mos_render.cpp): gfxstream's host renderer, at
 # pinned AOSP commits, built standalone with its own CMake (docs/M3.md), and
-# mos-render with it.
+# mos-render with it. render/gfxstream-strings.patch, on both: a VM's own GPU
+# strings (docs/M5.md, step 2).
 #
 #   render/build.sh [WORK_DIR]                    a Linux development machine
 #   render/build.sh android-arm64|android-x86_64  Android, with the NDK
 #
 # Linux (WORK_DIR default build/gfxstream): build/mos-render and
 # build/libgfxstream_backend.so next to it (it finds the library through its
-# rpath, $ORIGIN). The library is built once per set of pinned commits
-# (WORK_DIR/lib keeps it, with the headers in the sources: all mos-render
+# rpath, $ORIGIN). The library is built once per set of pinned commits and
+# version of the patch (WORK_DIR/lib keeps it, with the headers in the sources: all mos-render
 # needs; WORK_DIR/out is only the build). Needs git, cmake, ninja, g++
 # (gfxstream's code doesn't build with this clang), python3, zlib and the
 # EGL/GLES headers (Debian/Ubuntu: libegl-dev libgles-dev zlib1g-dev); at run
@@ -62,17 +63,21 @@ sources() {  # EGL_HEADERS: the directory with EGL/ and KHR/
   [ -d "$W/external/angle/include/EGL" ] || cp -r "$1/EGL" "$1/KHR" "$W/external/angle/include/"
 }
 
+# The patches (PATCH...), once per set of sources and version of them: the
+# sources as fetched, then each patch in turn.
+patched() {
+  local want="$STAMP $(cat "$@" | sha256sum | cut -d' ' -f1)" p
+  if [ "$(cat "$W/patched" 2>/dev/null)" = "$want" ]; then return; fi
+  git -C "$W/hardware/google/gfxstream" checkout -q -- .
+  git -C "$W/hardware/google/aemu" checkout -q -- .
+  for p in "$@"; do patch -s -p1 -d "$W/hardware/google" <"$PWD/$p"; done
+  echo "$want" >"$W/patched"
+}
+
 if [ $target = android ]; then
   NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME}}"
   sources "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
-  # The patch, once per set of sources and version of the patch.
-  want="$STAMP $(sha256sum <render/gfxstream-android.patch | cut -d' ' -f1)"
-  if [ "$(cat "$W/patched" 2>/dev/null)" != "$want" ]; then
-    git -C "$W/hardware/google/gfxstream" checkout -q -- .
-    git -C "$W/hardware/google/aemu" checkout -q -- .
-    patch -s -p1 -d "$W/hardware/google" <"$PWD/render/gfxstream-android.patch"
-    echo "$want" >"$W/patched"
-  fi
+  patched render/gfxstream-android.patch render/gfxstream-strings.patch
   cmake -S "$W/hardware/google/gfxstream" -B "$W/out-$short" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$abi \
     -DANDROID_PLATFORM=android-29 -DDEPENDENCY_RESOLUTION=AOSP -DBUILD_STANDALONE=ON \
@@ -85,8 +90,10 @@ if [ $target = android ]; then
   exit
 fi
 
-if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/null)" != "$STAMP" ]; then
+LSTAMP="$STAMP $(sha256sum <render/gfxstream-strings.patch | cut -d' ' -f1)"
+if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/null)" != "$LSTAMP" ]; then
   sources /usr/include
+  patched render/gfxstream-strings.patch
   # g++ 13 warns where gfxstream's -Werror was set for clang.
   for f in host/CMakeLists.txt host/vulkan/CMakeLists.txt; do
     f=$W/hardware/google/gfxstream/$f
@@ -100,7 +107,7 @@ if [ ! -f "$W/lib/libgfxstream_backend.so" ] || [ "$(cat "$W/lib/stamp" 2>/dev/n
 
   mkdir -p "$W/lib"
   strip --strip-unneeded -o "$W/lib/libgfxstream_backend.so" "$W/out/libgfxstream_backend.so"
-  echo "$STAMP" >"$W/lib/stamp"
+  echo "$LSTAMP" >"$W/lib/stamp"
 fi
 
 G=$W/hardware/google

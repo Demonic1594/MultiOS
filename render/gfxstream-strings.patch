@@ -1,0 +1,19 @@
+diff --git a/gfxstream/host/RenderControl.cpp b/gfxstream/host/RenderControl.cpp
+index 353b275..dcd9906 100644
+--- a/gfxstream/host/RenderControl.cpp
++++ b/gfxstream/host/RenderControl.cpp
+@@ -451,6 +451,14 @@ static EGLint rcGetGLString(EGLenum name, void* buffer, EGLint bufferSize) {
+         }
+     }
+ 
++    // MultiOS (render/gfxstream-strings.patch): the VM's own GPU, as its
++    // profile names it (mos-render sets these from its directory's gpu file),
++    // in place of "Google (...)" and "Android Emulator OpenGL ES Translator (...)".
++    if (name == GL_VENDOR || name == GL_RENDERER) {
++        const char* own = getenv(name == GL_VENDOR ? "MOS_GL_VENDOR" : "MOS_GL_RENDERER");
++        if (own && *own) glStr = own;
++    }
++
+     FrameBuffer* fb = FrameBuffer::getFB();
+ 
+     const gfxstream::host::FeatureSet& features = fb->getFeatures();

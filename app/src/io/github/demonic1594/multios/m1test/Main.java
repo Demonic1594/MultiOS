@@ -194,7 +194,9 @@ public class Main extends Activity {
       boolean active = r != null, free = !active && vm.busy == null;
       String what = vm.busy != null ? vm.busy : active ? r.state() : "stopped";
       TextView t = new TextView(this);
-      t.setText(vm.name + ": " + what + (shown == vm && active ? ", in the window" : ""));
+      Profile prof = vm.profile;
+      t.setText(vm.name + (prof != null ? " (" + prof.summary() + ")" : "") + ": " + what
+          + (shown == vm && active ? ", in the window" : ""));
       t.setTypeface(Typeface.DEFAULT_BOLD);
       LinearLayout row = new LinearLayout(this);
       row.addView(smallButton(active ? "Stop" : "Start", vm.busy == null && !(active && r.stopping()), v -> {
@@ -203,6 +205,7 @@ public class Main extends Activity {
       }));
       row.addView(smallButton("Show", active && shown != vm, v -> new Thread(() -> show(vm)).start()));
       row.addView(smallButton("Rename", true, v -> rename(vm)));
+      row.addView(smallButton("Profile", true, v -> profile(vm)));
       row.addView(smallButton("Reset", free, v -> confirm("Reset " + vm.name + "?",
           "Its data goes; it boots as a new device would.", () -> background("resetting " + vm.name, () -> {
             vms.reset(vm);
@@ -290,6 +293,37 @@ public class Main extends Activity {
           buildVmPanel();
         })
         .setNegativeButton("Cancel", null).show();
+  }
+
+  /** The device it says it is: its fields, and a new one from its next start (docs/M5.md, step 2). */
+  private void profile(Vms.Vm vm) {
+    Profile p = vm.profile;
+    boolean free = !vm.running() && vm.busy == null;
+    String note = free ? "A new one takes effect from its next start; its apps and data stay (Reset as well for a new device's)."
+        : "Stop it to give it a new one.";
+    AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(vm.name + ": " + (p != null ? p.summary() : "no profile"))
+        .setMessage((p != null ? p.describe() + "\n\n" : "") + note).setNegativeButton("Close", null);
+    if (free) {
+      b.setPositiveButton("New random", (d, w) -> newProfile(vm, Profile.make(null)));
+      b.setNeutralButton("Choose phone", (d, w) -> {
+        String[] labels = new String[Profile.DEVICES.length];
+        for (int i = 0; i < labels.length; i++) labels[i] = Profile.DEVICES[i].label;
+        new AlertDialog.Builder(this).setTitle(vm.name + " says it is a")
+            .setItems(labels, (d2, i) -> newProfile(vm, Profile.make(Profile.DEVICES[i])))
+            .setNegativeButton("Cancel", null).show();
+      });
+    }
+    b.show();
+  }
+
+  private void newProfile(Vms.Vm vm, Profile p) {
+    try {
+      vms.setProfile(vm, p);
+      line("(" + vm.name + " is a " + p.summary() + " from its next start: serial " + p.get("serial") + ")");
+    } catch (IOException x) {
+      line("(could not change its profile: " + x.getMessage() + ")");
+    }
+    buildVmPanel();
   }
 
   private void confirm(String title, String message, Runnable yes) {

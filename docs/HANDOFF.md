@@ -268,8 +268,12 @@ Full design: `docs/DESIGN.md`.
    longer crash-loops), and the renderer reads buffers the CPU drew (a
    renderer crashed on `rcUpdateColorBufferDMA` with two VMs up). Step 1c
    is done: the VM list in the app, with two VMs at once to the home screen
-   on the phone. Next: step 2, identity profiles; then reset as a new
-   device.
+   on the phone. Step 2a is done on the development machine: a profile per
+   VM (`Profile.java`: model, brand, device, manufacturer, fingerprint,
+   serial, GPU strings) written to the VM's `debug_ramdisk/adb_debug.prop`,
+   `.mos/proc/cmdline` and `.mos/gpu` before each start
+   (`render/gfxstream-strings.patch` for the GPU). Next: the phone check,
+   then 2b (IMEI/MEID through a modem stand-in); then reset as a new device.
 3. pid 1 gaps (`docs/M4.md`): `kill(-1)`, `/proc` listings and process
    groups still show real pids; the phone's answer to `mos-run -N` (a pid
    namespace) may change the choice. Gaps list: `docs/M2b.md`.
@@ -277,7 +281,8 @@ The test app (`app/`, built by `ci/apk.sh`, no Gradle) runs each
 milestone's test script from inside an app (after each install or update,
 and with "Run tests"); add new ones to its asset list. Its "VMs" list
 (`Vms.java`, `FullVm.java`) makes, starts, shows, renames, resets and
-deletes VMs of the full image on one shared tree (`docs/M5.md`, step 1c).
+deletes VMs of the full image on one shared tree (`docs/M5.md`, step 1c),
+and gives each a profile (step 2a).
 Then M3 graphics (boot animation in a window — go/no-go); M4 boot to home
 screen; M5 the P0 identity features.
 

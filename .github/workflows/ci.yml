@@ -20,7 +20,7 @@ jobs:
           path: |
             build/gfxstream-android
             !build/gfxstream-android/out-*
-          key: gfxstream-android-${{ hashFiles('render/build.sh', 'render/gfxstream-android.patch') }}
+          key: gfxstream-android-${{ hashFiles('render/build.sh', 'render/gfxstream-android.patch', 'render/gfxstream-strings.patch') }}
       - name: Build mos-render for Android (gfxstream with the NDK)
         run: |
           sudo apt-get install -y -q ninja-build
@@ -94,7 +94,7 @@ jobs:
           path: |
             build/gfxstream
             !build/gfxstream/out
-          key: gfxstream-x86_64-${{ hashFiles('render/build.sh') }}
+          key: gfxstream-x86_64-${{ hashFiles('render/build.sh', 'render/gfxstream-strings.patch') }}
       - name: Build mos-render (gfxstream, once per pinned commits)
         run: render/build.sh
       - uses: actions/download-artifact@v4

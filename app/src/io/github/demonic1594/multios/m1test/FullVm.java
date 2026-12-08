@@ -91,6 +91,12 @@ final class FullVm {
   void run() throws Exception {
     stopping = false;
     line("== booting it on the shared tree, with the renderer (mos-run -b -g mos-render -s) ==");
+    Profile prof = vm.profile;
+    if (prof != null) {  // where the guest reads it: docs/M5.md, step 2
+      prof.apply(tree);
+      line("[INFO] it says it is a " + prof.summary() + " (model " + prof.get("model") + ", serial "
+          + prof.get("serial") + ", GPU " + prof.get("gl_vendor") + " " + prof.get("gl_renderer") + ")");
+    }
     File out = new File(dir, "vm-out.txt");
     ProcessBuilder pb = new ProcessBuilder(mosRun, "-b", "-g", mosRender, "-s", vms.shared.getPath(),
         "-r", tree.getPath(), "/system/bin/init", "second_stage").redirectErrorStream(true).redirectOutput(out);
@@ -124,6 +130,7 @@ final class FullVm {
           String at = String.format(Locale.ROOT, "%.0f s", (SystemClock.elapsedRealtime() - t0) / 1000.0);
           line("[INFO] " + marks[i][2] + " at " + at);
           setState("booting: " + marks[i][2] + " at " + at);
+          if (i == 0) Profile.hide(tree);  // init read the props before it started any service
           if (marks[i][2].equals("zygote")) startLiveLog();  // logd has run since init
         }
       }
@@ -213,6 +220,7 @@ final class FullVm {
     for (String l : focus.split("\n")) {
       if (l.contains("mCurrentFocus") || l.contains("mFocusedApp")) line("[INFO] " + l.trim());
     }
+    reportIdentity();
     reportServiceDeaths();
     List<String> picked = new ArrayList<>();
     List<String> stack = new ArrayList<>();  // the first crash of a Java process, whole
@@ -349,6 +357,33 @@ final class FullVm {
       // unreadable or gone
     }
     return -1;
+  }
+
+  /** What the guest says it is, against its profile: the props apps read, the GPU's name. */
+  private void reportIdentity() {
+    Profile p = vm.profile;
+    if (p == null) return;
+    String[][] want = {
+      {"ro.product.model", p.get("model")}, {"ro.product.brand", p.get("brand")},
+      {"ro.product.manufacturer", p.get("manufacturer")}, {"ro.product.device", p.get("device")},
+      {"ro.product.name", p.get("name")}, {"ro.serialno", p.get("serial")},
+      {"ro.build.fingerprint", p.get("fingerprint")},
+    };
+    List<String> off = new ArrayList<>();
+    for (String[] kv : want) {
+      String got = attach("/system/bin/getprop", kv[0]).trim();
+      if (!got.equals(kv[1])) off.add(kv[0] + " is \"" + got + "\", not \"" + kv[1] + "\"");
+    }
+    String gles = "";
+    for (String l : attach("/system/bin/dumpsys", "SurfaceFlinger").split("\n")) {
+      if (l.trim().startsWith("GLES:")) gles = l.trim();
+    }
+    if (!gles.startsWith("GLES: " + p.get("gl_vendor") + ", " + p.get("gl_renderer") + ",")) {
+      off.add("SurfaceFlinger's " + (gles.isEmpty() ? "GLES line is missing" : "\"" + clip(gles, 120) + "\""));
+    }
+    line((off.isEmpty() ? "[PASS] " : "[FAIL] ") + "it is the device its profile says: " + p.summary() + ", serial "
+        + p.get("serial") + ", GPU " + p.get("gl_renderer") + (off.isEmpty() ? "" : "; but " + String.join("; ", off)));
+    line("[INFO] its Android ID: " + attach("/system/bin/settings", "get", "secure", "android_id").trim());
   }
 
   /** The guest's init logs each service that dies: which ones did, how often, and how. */

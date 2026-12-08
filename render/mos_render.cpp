@@ -666,6 +666,28 @@ static void take(int lfd) {
 // ---- start --------------------------------------------------------------------------
 static void on_fence(void *, struct stream_renderer_fence *) {}
 
+// The VM's own GPU, as its profile names it (docs/M5.md, step 2): DIR/gpu,
+// "vendor=..." and "renderer=..." lines, which the guest's GL_VENDOR and
+// GL_RENDERER then say (render/gfxstream-strings.patch reads them from the
+// environment). Without the file, gfxstream's own: "Google (host vendor)",
+// "Android Emulator OpenGL ES Translator (host GPU)".
+static void own_gpu() {
+  FILE *f = fopen((dir + "/gpu").c_str(), "re");
+  if (!f) return;
+  char l[512];
+  while (fgets(l, sizeof l, f)) {
+    l[strcspn(l, "\r\n")] = 0;
+    const char *v = strchr(l, '=');
+    if (!v || !v[1]) continue;
+    std::string k(l, v - l);
+    if (k == "vendor") setenv("MOS_GL_VENDOR", v + 1, 1);
+    else if (k == "renderer") setenv("MOS_GL_RENDERER", v + 1, 1);
+    else continue;
+    say("the guest's GL_%s: %s", k == "vendor" ? "VENDOR" : "RENDERER", v + 1);
+  }
+  fclose(f);
+}
+
 int main(int argc, char **argv) {
   int w = 720, h = 1280, o;
   while ((o = getopt(argc, argv, "s:")) != -1) {
@@ -706,6 +728,7 @@ int main(int argc, char **argv) {
   // (this guest uses the pipe) and native sync (no goldfish_sync device yet).
   // On: freeing color buffers when their refcount connections close.
   setenv("EGL_PLATFORM", "surfaceless", 0);  // Mesa without a window system
+  own_gpu();
   static const char features[] =
       "VirtioGpuNext:disabled,VirtioGpuNativeSync:disabled,VirtioGpuFenceContexts:disabled,"
       "GlAsyncSwap:disabled,RefCountPipe:enabled";
